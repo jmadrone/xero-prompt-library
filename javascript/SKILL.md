@@ -165,6 +165,7 @@ export const xeroConnections = pgTable(
     tenantId: text("tenant_id").notNull(),           // Xero org id
     tenantName: text("tenant_name"),
     tokenSetEnc: text("token_set_enc").notNull(),     // ENCRYPTED JSON of the xero-node tokenSet
+    status: text("status").notNull().default("active"), // "active" | "needs_reconnect"
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -281,6 +282,7 @@ for (const t of xero.tenants) {
     tenantId: t.tenantId,
     tenantName: t.tenantName,
     tokenSetEnc,
+    status: "active",                                 // a reconnect clears needs_reconnect
     expiresAt: new Date(tokenSet.expires_at! * 1000),
   });
 }
@@ -292,13 +294,23 @@ await deleteFlowState(flow.state);
 ```ts
 async function getXeroFor(userId: string, tenantId: string) {
   const conn = await loadXeroConnection(userId, tenantId);
-  if (!conn) throw new Error("User has not connected this Xero org");
+  if (!conn || conn.status !== "active") {
+    throw new Error("User has not connected this Xero org (or must reconnect)");
+  }
 
   const xero = makeXeroClient();
   await xero.setTokenSet(JSON.parse(decrypt(conn.tokenSetEnc)));
 
   if (xero.readTokenSet().expired()) {
-    const refreshed = await xero.refreshToken(); // throws if refresh token is dead
+    let refreshed;
+    try {
+      refreshed = await xero.refreshToken();
+    } catch (err) {
+      // Dead/expired/revoked refresh token. Flag EVERY row sharing it (the siblings hold
+      // the same dead token) so the UI shows "reconnect" — never loop on failed refreshes.
+      await markXeroNeedsReconnect(conn.userId, conn.tokenSetEnc); // UPDATE … SET status='needs_reconnect' WHERE token_set_enc = old
+      throw err;
+    }
     // CRITICAL multi-tenant trap: when one consent authorized several orgs, they all
     // share ONE token set. Refreshing rotates the refresh token and INVALIDATES the
     // old one, so updating only THIS row leaves every sibling org holding a dead token
@@ -312,14 +324,16 @@ async function getXeroFor(userId: string, tenantId: string) {
   return { xero, tenantId };
 }
 
-// Example write (note the explicit tenantId, summarizeErrors, unitdp, idempotency):
+// Example write (note the explicit tenantId, summarizeErrors, unitdp, idempotency).
+// The idempotency key is minted ONCE when the order is created and stored on the order
+// row, then reused unchanged on every retry — a fresh key per call protects nothing.
 const { xero } = await getXeroFor(userId, tenantId);
 await xero.accountingApi.createInvoices(
   tenantId,
   { invoices: [{ /* type, contact, lineItems, ... */ }] },
   /* summarizeErrors */ false,
   /* unitdp */ 4,
-  { idempotencyKey: order.idempotencyKey ?? crypto.randomUUID() },
+  { idempotencyKey: order.idempotencyKey },
 );
 ```
 

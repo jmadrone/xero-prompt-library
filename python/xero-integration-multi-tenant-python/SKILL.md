@@ -1,6 +1,6 @@
 ---
 name: xero-integration-multi-tenant-python
-description: Build a MULTI-TENANT Xero integration in PYTHON where each end user connects THEIR OWN Xero organisation with their own tokens. Use whenever writing Python (Flask, FastAPI, Django) that talks to Xero for many customers — a SaaS, marketplace app, or anything with a "connect your Xero" button — even if the user just says "add Xero" or "Xero OAuth" without saying multi-tenant. Covers OAuth2 + PKCE consent (Authlib), the `xero-python` SDK, per-user encrypted token storage, the global token getter/saver trap, refresh rotation across sibling orgs, tenant selection, disconnect, granular scopes, connection/tier limits, and production gotchas (dates, money, tax, idempotency, rate limits, pagination). Read BEFORE writing any multi-tenant Xero code in Python. If the app talks to ONE Xero org the builder owns, use the single-tenant shortcut at the top instead. For JS/TS use the `xero-integration-multi-tenant` (xero-node) skill.
+description: Build a MULTI-TENANT Xero integration in PYTHON where each end user connects THEIR OWN Xero organisation with their own tokens. Use whenever writing Python (Flask, FastAPI, Django) that talks to Xero for many customers — a SaaS, marketplace app, or anything with a "connect your Xero" button — even if the user just says "add Xero" or "Xero OAuth" without saying multi-tenant. Covers OAuth2 + PKCE consent (Authlib), the `xero-python` SDK, per-user encrypted token storage, the shared-ApiClient token trap, refresh rotation across sibling orgs, tenant selection, disconnect, granular scopes, connection/tier limits, and production gotchas (dates, money, tax, idempotency, rate limits, pagination). Read BEFORE writing any multi-tenant Xero code in Python. If the app talks to ONE Xero org the builder owns, use the single-tenant shortcut at the top instead. For JS/TS use the `xero-integration-multi-tenant` (xero-node) skill.
 ---
 
 # Multi-tenant Xero in Python (each user connects their own Xero)
@@ -146,18 +146,23 @@ def decrypt(blob: str) -> str:
 Note that AES-GCM uses a random nonce, so encrypting the same token twice yields two
 different ciphertexts. Section 5 relies on encrypting **once** and reusing the ciphertext.
 
-## 3. The #1 Python trap: token getter/saver are GLOBAL
+## 3. The #1 Python trap: a shared `ApiClient` shares one token
 
-`xero-python` does not take a token per call. You register two callbacks on the shared
-`ApiClient` — a **getter** it calls before each request, and a **saver** it calls after a
-refresh. The official sample wires these to the Flask `session`, i.e. **one user**. In
-multi-tenant that means every request shares one token. Wire them instead to a
-**`ContextVar`** that resolves *which* connection the current request acts as — correct
-under both threads and async.
+`xero-python` does not take a token per call. Token state lives on the **`ApiClient`**:
+you register a **getter** it calls before each request and a **saver** it calls after a
+refresh, and `set_oauth2_token()` / `refresh_oauth2_token()` act on the client's own
+token. The official sample builds **one module-level client** wired to the Flask
+`session`, i.e. **one user**. In multi-tenant, a shared client means concurrent requests
+can read — or worse, *refresh with* — each other's tokens, and a ContextVar on the getter
+alone doesn't stop the refresh path writing to shared state.
+
+**Build a fresh `ApiClient` per request**, with its getter/saver closed over that one
+connection. Construction is cheap, and there is no shared token state left to leak — the
+same reason the JS skill makes a new `XeroClient` per request.
 
 ```python
 # xero.py
-import os, json, contextvars
+import os, json
 from dataclasses import dataclass
 from xero_python.api_client import ApiClient
 from xero_python.api_client.configuration import Configuration
@@ -167,41 +172,39 @@ from .crypto import encrypt, decrypt
 @dataclass
 class ConnCtx:
     user_id: str
-    tenant_id: str
     token: dict          # current oauthlib token dict
     token_set_enc: str   # ciphertext as loaded from the DB (used to find sibling rows)
 
-current_conn: contextvars.ContextVar[ConnCtx | None] = contextvars.ContextVar(
-    "current_conn", default=None)
+def make_api_client(ctx: ConnCtx) -> ApiClient:
+    """A NEW client (and Configuration) per request, bound to exactly one connection."""
+    client = ApiClient(
+        Configuration(oauth2_token=OAuth2Token(
+            client_id=os.environ["XERO_CLIENT_ID"],
+            client_secret=os.environ["XERO_CLIENT_SECRET"],
+        )),
+        pool_threads=1,
+    )
 
-api_client = ApiClient(
-    Configuration(oauth2_token=OAuth2Token(
-        client_id=os.environ["XERO_CLIENT_ID"],
-        client_secret=os.environ["XERO_CLIENT_SECRET"],
-    )),
-    pool_threads=1,
-)
+    @client.oauth2_token_getter
+    def _get_token():
+        return ctx.token
 
-@api_client.oauth2_token_getter
-def _get_token():
-    ctx = current_conn.get()
-    if ctx is None:
-        raise RuntimeError("No Xero connection context set for this request")
-    return ctx.token
+    @client.oauth2_token_saver
+    def _save_token(token: dict):
+        # One consent can authorise several orgs that SHARE one token set. A refresh
+        # rotates (and invalidates) the old refresh token, so update EVERY row holding the
+        # previous ciphertext — not just this tenant's — or the siblings will hold a dead
+        # token and wrongly flip to needs_reconnect on their next call.
+        new_enc = encrypt(json.dumps(token))
+        update_tokens_for_shared_set(ctx.user_id, old_enc=ctx.token_set_enc,
+                                     new_enc=new_enc, expires_at=token["expires_at"])
+        ctx.token = token
+        ctx.token_set_enc = new_enc
 
-@api_client.oauth2_token_saver
-def _save_token(token: dict):
-    ctx = current_conn.get()
-    # One consent can authorise several orgs that SHARE one token set. A refresh rotates
-    # (and invalidates) the old refresh token, so update EVERY row holding the previous
-    # ciphertext — not just this tenant's — or the siblings will hold a dead token and
-    # wrongly flip to needs_reconnect on their next call.
-    new_enc = encrypt(json.dumps(token))
-    update_tokens_for_shared_set(ctx.user_id, old_enc=ctx.token_set_enc,
-                                 new_enc=new_enc, expires_at=token["expires_at"])
-    ctx.token = token
-    ctx.token_set_enc = new_enc
+    return client
 ```
+
+Never cache the returned client on a module, global, session or app object.
 
 ## 4. Start consent (per user, persisting state AND code_verifier)
 
@@ -267,30 +270,27 @@ def handle_callback(request_url: str, state: str):
     token = dict(oauth.fetch_token(TOKEN_URL, authorization_response=request_url))
 
     # Encrypt ONCE. The same ciphertext goes in the context AND every row, so the saver
-    # can find siblings by ciphertext if a refresh happens during this handler.
-    token_set_enc = encrypt(json.dumps(token))
-    reset = current_conn.set(ConnCtx(user_id=flow.user_id, tenant_id="",
-                                     token=token, token_set_enc=token_set_enc))
-    try:
-        # A single consent can authorise MULTIPLE orgs sharing this ONE token set.
-        # Don't assume connections[0]: store all, then let the user pick a default.
-        connections = IdentityApi(api_client).get_connections()
-        for c in connections:                           # c.id, c.tenant_id, c.tenant_name, c.tenant_type
-            if c.tenant_type != "ORGANISATION":
-                continue
-            upsert_connection(user_id=flow.user_id, tenant_id=c.tenant_id,
-                              connection_id=c.id, tenant_name=c.tenant_name,
-                              token_set_enc=token_set_enc, expires_at=token["expires_at"],
-                              status="active")
-    finally:
-        current_conn.reset(reset)
+    # can find siblings by ciphertext if a refresh ever happens mid-flow.
+    ctx = ConnCtx(user_id=flow.user_id, token=token,
+                  token_set_enc=encrypt(json.dumps(token)))
+
+    # A single consent can authorise MULTIPLE orgs sharing this ONE token set.
+    # Don't assume connections[0]: store all, then let the user pick a default.
+    connections = IdentityApi(make_api_client(ctx)).get_connections()
+    for c in connections:                               # c.id, c.tenant_id, c.tenant_name, c.tenant_type
+        if c.tenant_type != "ORGANISATION":
+            continue
+        upsert_connection(user_id=flow.user_id, tenant_id=c.tenant_id,
+                          connection_id=c.id, tenant_name=c.tenant_name,
+                          token_set_enc=ctx.token_set_enc, expires_at=ctx.token["expires_at"],
+                          status="active")
     delete_flow_state(state)
 ```
 
 If the user connected more than one org, show a picker rather than silently choosing —
 writing to the wrong company's books is the worst failure mode this app has.
 
-## 6. Use it per request (set context, refresh, persist rotation)
+## 6. Use it per request (fresh client, refresh, persist rotation)
 
 ```python
 import time
@@ -303,23 +303,20 @@ def xero_for(user_id: str, tenant_id: str):
     conn = load_connection(user_id, tenant_id)
     if not conn or conn.status != "active":
         raise LookupError("User has not connected this Xero org (or must reconnect)")
-    token = json.loads(decrypt(conn.token_set_enc))
-    reset = current_conn.set(ConnCtx(user_id, tenant_id, token, conn.token_set_enc))
-    try:
-        # Proactively refresh within ~2 min of expiry. refresh_oauth2_token() calls the
-        # saver, which rotates ALL sibling rows (section 3).
-        if token.get("expires_at", 0) - time.time() < 120:
-            try:
-                api_client.set_oauth2_token(token)
-                api_client.refresh_oauth2_token()
-            except Exception:
-                # Dead/expired/revoked refresh token: mark broken, surface "reconnect".
-                # Never loop on failed refreshes.
-                mark_needs_reconnect(user_id, conn.token_set_enc)
-                raise
-        yield api_client, tenant_id
-    finally:
-        current_conn.reset(reset)
+    ctx = ConnCtx(user_id, json.loads(decrypt(conn.token_set_enc)), conn.token_set_enc)
+    client = make_api_client(ctx)                       # this request's own client
+    # Proactively refresh within ~2 min of expiry. refresh_oauth2_token() calls the
+    # saver, which rotates ALL sibling rows (section 3).
+    if ctx.token.get("expires_at", 0) - time.time() < 120:
+        try:
+            client.set_oauth2_token(ctx.token)
+            client.refresh_oauth2_token()
+        except Exception:
+            # Dead/expired/revoked refresh token: mark broken, surface "reconnect".
+            # Never loop on failed refreshes.
+            mark_needs_reconnect(user_id, conn.token_set_enc)
+            raise
+    yield client, tenant_id
 
 # Example write — explicit tenant_id, per-item errors, controlled rounding, idempotency:
 with xero_for(user_id, tenant_id) as (client, tid):
@@ -345,13 +342,14 @@ When a user disconnects an org in **your** app, also revoke it in Xero so it sto
 against your connection limit and disappears from their Xero "connected apps" list:
 
 ```python
+conn = load_connection(user_id, tenant_id)
 with xero_for(user_id, tenant_id) as (client, _):
     IdentityApi(client).delete_connection(conn.connection_id)   # DELETE /connections/{id}
 delete_connection_row(user_id, tenant_id)
 ```
 
 To disconnect **everything** for a user at once (account deletion, "remove Xero" button),
-`api_client.revoke_oauth2_token()` revokes the refresh token and removes all of that token
+`client.revoke_oauth2_token()` (on the client from `xero_for`) revokes the refresh token and removes all of that token
 set's connections in one call — then delete every row sharing that ciphertext.
 
 The user can also revoke from inside Xero. You find out when the next refresh fails —
@@ -368,8 +366,8 @@ which is why section 6 flips `status` to `needs_reconnect` instead of retrying.
 - **Always pass `tenant_id` explicitly** on every `AccountingApi` call; never derive it from
   anything but the current request's authenticated user.
 - On a failed refresh, **mark the connection broken and prompt re-connect** — don't retry.
-- Keep all Xero access in **one module**; resolve tenant context per request via the
-  `ContextVar`, never a module/global/session variable.
+- Keep all Xero access in **one module**; build a fresh `ApiClient` per request with
+  `make_api_client`, never a shared module/global/session client.
 - Add `.env` (and any local token dumps) to `.gitignore`.
 
 ## Don't want to hand-roll it?

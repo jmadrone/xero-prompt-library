@@ -41,7 +41,7 @@ the three-part `iv.tag.enc` ciphertext shape below is correct on this stack.
 
 ## ⚠️ Pre-flight — do this FIRST (skipping it costs hours)
 
-Three checks. Each one prevents a class of bug that produces a misleading
+Four checks. Each one prevents a class of bug that produces a misleading
 upstream error from Xero. Do them **before** you wire the Connect button to a
 human.
 
@@ -343,16 +343,16 @@ correctly inside a server route because it's the actual public URL Xero hit).
 
 ### `xeroStart` (consent kickoff)
 
-> ### ⚠️ Lock this behind admin auth before you connect (or accept the prototype risk)
+> ### ⚠️ `xeroStart` is admin-gated by default — keep it that way
 >
-> Anyone who can reach `xeroStart` can complete a connect and **overwrite your
-> single token row with a different Xero org's tokens**, pointing your whole app
-> at someone else's books. Production apps MUST gate `xeroStart` with
-> `requireSupabaseAuth` + `has_role(userId, 'admin')`.
+> Anyone who can reach an ungated `xeroStart` can complete a connect and
+> **overwrite your token row with a different Xero org's tokens**, pointing your
+> whole app at someone else's books. The code below gates it with
+> `requireSupabaseAuth` + an admin role check. Do not remove either for production.
 
 **Prototype escape hatch (v1/internal demos only).** If you're shipping an
-unauthenticated dashboard for v1 and explicitly accept the risk, you may leave
-`xeroStart` ungated **only if** all of the following hold:
+unauthenticated dashboard for v1 and explicitly accept the risk, you may remove
+the middleware and the admin check **only if** all of the following hold:
 
 - A visible, persistent warning banner on the dashboard saying "unauthenticated
   admin — do not share this URL".
@@ -367,14 +367,24 @@ unauthenticated dashboard for v1 and explicitly accept the risk, you may leave
 ```ts
 // src/lib/xero-start.functions.ts
 import { createServerFn } from "@tanstack/react-start";
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 import { XERO, randomState } from "./xero-config";
 import { resolveRedirectUri } from "./xero-redirect";
 
 export const xeroStart = createServerFn({ method: "POST" })
-  // .middleware([requireSupabaseAuth])  // ENABLE for production
+  .middleware([requireSupabaseAuth])   // ON by default — read the escape hatch above before removing
   .inputValidator((d: { origin?: string } | undefined) => ({ origin: d?.origin ?? "" }))
-  .handler(async ({ data /*, context */ }) => {
+  .handler(async ({ data, context }) => {
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+
+    // Only an admin may (re)connect the app's Xero org. This assumes the usual
+    // `user_roles` table + `has_role(_user_id, _role)` SQL function — adapt it to the
+    // project's role model if it differs.
+    const { data: isAdmin, error: roleErr } = await supabaseAdmin.rpc("has_role", {
+      _user_id: context.userId, _role: "admin",
+    });
+    if (roleErr) throw new Error(`Admin check failed: ${roleErr.message} — create has_role or adapt this check.`);
+    if (!isAdmin) throw new Error("Only an admin can connect Xero.");
 
     // Pre-flight: fail fast with a useful message.
     const clientId = process.env.XERO_CLIENT_ID;
@@ -476,10 +486,20 @@ export const Route = createFileRoute("/api/public/xero/callback")({
         }
         const tokenSet = await tokenRes.json();
 
-        const conns = await fetch(XERO.connections, {
+        const connsRes = await fetch(XERO.connections, {
           headers: { Authorization: `Bearer ${tokenSet.access_token}` },
-        }).then((r) => r.json()) as Array<{ tenantId: string; tenantName: string }>;
+        });
+        if (!connsRes.ok) {
+          console.error("[xero] /connections failed", connsRes.status, await connsRes.text());
+          return back("?error=connections");
+        }
+        // Only ORGANISATION tenants are accounting orgs (e.g. PRACTICEMANAGER is not).
+        const conns = (await connsRes.json() as Array<{ tenantId: string; tenantName: string; tenantType: string }>)
+          .filter((c) => c.tenantType === "ORGANISATION");
+        if (conns.length === 0) return back("?error=no_organisation");
 
+        // Encrypt ONCE: if the owner ticked several orgs they all share this token set,
+        // and refresh (§5) finds the sibling rows by this identical ciphertext.
         const enc = encrypt(JSON.stringify(tokenSet));
         const expiresAt = new Date(Date.now() + tokenSet.expires_in * 1000).toISOString();
         for (const c of conns) {
@@ -489,6 +509,10 @@ export const Route = createFileRoute("/api/public/xero/callback")({
             { onConflict: "tenant_id" },
           );
         }
+        // A new consent supersedes the old one: drop rows for orgs it didn't include,
+        // so a stale org (holding a dead token) can never be picked up later.
+        await supabaseAdmin.from("xero_connection").delete()
+          .not("tenant_id", "in", `(${conns.map((c) => c.tenantId).join(",")})`);
         await supabaseAdmin.from("xero_oauth_flows").delete().eq("state", state);
         return back("?connected=1");
         } catch (e) {
@@ -507,6 +531,12 @@ export const Route = createFileRoute("/api/public/xero/callback")({
 
 ## 5. Use it per request (refresh + persist rotation)
 
+If the owner ticked more than one org on Xero's consent screen, every one is
+stored and they all share one token set. `getAccessToken()` then refuses to guess
+and requires an explicit `tenantId`; refresh updates **every** row sharing the
+token, or the others are left holding a dead refresh token. For a truly
+single-org app, have the owner tick only one org when connecting.
+
 ```ts
 // src/lib/server/xero-token.server.ts
 import { XERO, basicAuth } from "@/lib/xero-config";
@@ -516,10 +546,11 @@ export async function getAccessToken(tenantId?: string) {
   const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
   const q = supabaseAdmin.from("xero_connection").select("*");
-  const { data: conn } = tenantId
-    ? await q.eq("tenant_id", tenantId).single()
-    : await q.limit(1).single();
-  if (!conn) throw new Error("Xero is not connected yet");
+  const { data: rows } = tenantId ? await q.eq("tenant_id", tenantId) : await q;
+  if (!rows?.length) throw new Error("Xero is not connected yet");
+  // Never pick an arbitrary org: with several connected, the caller must say which.
+  if (rows.length > 1) throw new Error("Several Xero orgs are connected — pass tenantId");
+  const conn = rows[0];
 
   let tokenSet = JSON.parse(decrypt(conn.token_set_enc));
 
@@ -534,21 +565,25 @@ export async function getAccessToken(tenantId?: string) {
     });
     if (!res.ok) {
       await supabaseAdmin.from("xero_connection")
-        .update({ status: "needs_reconnect" }).eq("tenant_id", conn.tenant_id);
+        .update({ status: "needs_reconnect" }).eq("token_set_enc", conn.token_set_enc);
       throw new Error("Xero refresh failed — reconnect required");
     }
     tokenSet = await res.json();   // refresh_token ROTATES — must persist
+    // Update EVERY row that shared the old token set (matched on the old ciphertext),
+    // not just this org — the old refresh token is now dead for all of them.
     await supabaseAdmin.from("xero_connection").update({
       token_set_enc: encrypt(JSON.stringify(tokenSet)),
       expires_at: new Date(Date.now() + tokenSet.expires_in * 1000).toISOString(),
       updated_at: new Date().toISOString(),
-    }).eq("tenant_id", conn.tenant_id);
+    }).eq("token_set_enc", conn.token_set_enc);
   }
   return { accessToken: tokenSet.access_token as string, tenantId: conn.tenant_id as string };
 }
 ```
 
-Example write (idempotency key, `summarizeErrors=false`, `unitdp=4`):
+Example write (`summarizeErrors=false`, `unitdp=4`, and the order's **persisted**
+idempotency key — minted once when the order is created, stored on the order row,
+and sent unchanged on every retry; a fresh key per call protects nothing):
 
 ```ts
 const { accessToken, tenantId } = await getAccessToken();
@@ -557,7 +592,7 @@ await fetch(`${XERO.api}/Invoices?unitdp=4&summarizeErrors=false`, {
   headers: {
     Authorization: `Bearer ${accessToken}`,
     "Xero-Tenant-Id": tenantId,
-    "Idempotency-Key": crypto.randomUUID(),
+    "Idempotency-Key": order.idempotencyKey,   // from the order row — same key on retry
     "Content-Type": "application/json",
     Accept: "application/json",
   },

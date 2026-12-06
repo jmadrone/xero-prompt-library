@@ -33,9 +33,10 @@ early. Verify current numbers at https://developer.xero.com/pricing.
 
 ## 2. Tokens and tenants
 
-- **Getter/saver are global — keep context per request.** The #1 Python multi-tenant bug:
-  never resolve "the current token" from a global/module/session variable. Always go through
-  the `ContextVar` set at the start of the request.
+- **One `ApiClient` per request.** The #1 Python multi-tenant bug: token state lives on
+  the `ApiClient`, so a shared (module/global/session) client lets concurrent requests read
+  or refresh with each other's tokens. Build a fresh one per request with
+  `make_api_client` (SKILL.md section 3).
 - **`offline_access` is mandatory** for a refresh token.
 - **Lifetimes:** access token ~30 min; refresh token ~60 days and **rotates on every
   refresh**. Persist the new refresh token each time (the saver does this) or the next

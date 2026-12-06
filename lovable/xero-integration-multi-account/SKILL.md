@@ -67,7 +67,7 @@ If any is false, use `xero-integration-single-account` (one stored token set).
 
 ## ⚠️ Pre-flight — do this FIRST (skipping it costs hours)
 
-Three checks. Each one prevents a class of bug that produces a misleading
+Four checks. Each one prevents a class of bug that produces a misleading
 upstream error from Xero. Do them **before** you wire the Connect button to a
 human.
 
@@ -542,9 +542,17 @@ export const Route = createFileRoute("/api/public/xero/callback")({
         const tokenSet = await tokenRes.json();
 
         // which orgs did this single consent authorize?
-        const conns = await fetch(XERO.connections, {
+        const connsRes = await fetch(XERO.connections, {
           headers: { Authorization: `Bearer ${tokenSet.access_token}` },
-        }).then((r) => r.json()) as Array<{ tenantId: string; tenantName: string }>;
+        });
+        if (!connsRes.ok) {
+          console.error("[xero] /connections failed", connsRes.status, await connsRes.text());
+          return back("?error=connections");
+        }
+        // Only ORGANISATION tenants are accounting orgs (e.g. PRACTICEMANAGER is not).
+        const conns = (await connsRes.json() as Array<{ tenantId: string; tenantName: string; tenantType: string }>)
+          .filter((c) => c.tenantType === "ORGANISATION");
+        if (conns.length === 0) return back("?error=no_organisation");
 
         // A single consent can authorize MULTIPLE orgs that all SHARE ONE token set.
         // Don't assume conns[0]. Encrypt ONCE and write the IDENTICAL ciphertext to every
@@ -665,7 +673,9 @@ export async function getAccessToken(userId: string, tenantId: string) {
 
 Example write inside an authenticated server function — note the explicit
 `Xero-Tenant-Id` header (there is no implicit "current org"), `summarizeErrors=false`,
-`unitdp=4`, and an idempotency key:
+`unitdp=4`, and the order's **persisted** idempotency key (minted once when the
+order is created, stored on the order row, and sent unchanged on every retry — a
+fresh key per call protects nothing):
 
 ```ts
 // src/lib/xero-invoices.functions.ts
@@ -676,7 +686,8 @@ import { XERO } from "./xero-config";
 
 export const createInvoice = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ tenantId: z.string(), invoice: z.unknown() }).parse(d))
+  .inputValidator((d) =>
+    z.object({ tenantId: z.string(), invoice: z.unknown(), idempotencyKey: z.string().max(128) }).parse(d))
   .handler(async ({ data, context }) => {
     const { getAccessToken } = await import("./server/xero-token.server");
     const accessToken = await getAccessToken(context.userId, data.tenantId);
@@ -686,7 +697,7 @@ export const createInvoice = createServerFn({ method: "POST" })
       headers: {
         Authorization: `Bearer ${accessToken}`,
         "Xero-Tenant-Id": data.tenantId,                       // REQUIRED — wrong id writes to wrong books
-        "Idempotency-Key": crypto.randomUUID(),
+        "Idempotency-Key": data.idempotencyKey,                // from the order row — same key on retry
         "Content-Type": "application/json",
         Accept: "application/json",
       },
@@ -754,8 +765,11 @@ not polish:
 2. **Render a Disconnect button** so the user can drop the link themselves —
    without one, the only way out is a database edit. The button should:
    - Call a `xeroDisconnect` server fn gated by `requireSupabaseAuth`, scoped
-     to the calling `user_id` + `client_id`/`tenant_id`, that deletes the
-     matching `xero_connections` row(s).
+     to the calling `user_id`, that deletes the matching `xero_connections`
+     rows. Revoking the refresh token (next bullet) disconnects **every** org
+     authorised by the same consent, so delete all rows that share its
+     `token_set_enc` — not just the one clicked — and say so in the
+     confirmation.
    - **Also revoke on Xero's side** by POSTing the refresh token to
      `https://identity.xero.com/connect/revocation` with Basic auth. Deleting
      locally does NOT invalidate Xero's stored refresh token — a leaked backup
@@ -803,12 +817,16 @@ export const xeroDisconnect = createServerFn({ method: "POST" })
       }
     }
 
-    // Delete every sibling row that shared this token set, not just the one tenant.
-    await supabaseAdmin
-      .from("xero_connections")
-      .delete()
-      .eq("user_id", context.userId)
-      .eq("tenant_id", data.tenantId);
+    // Revocation killed the token for EVERY org this consent authorised, so delete all
+    // sibling rows (matched on the shared ciphertext), not just this tenant — otherwise
+    // the siblings keep a dead token and still look "connected".
+    if (conn?.token_set_enc) {
+      await supabaseAdmin
+        .from("xero_connections")
+        .delete()
+        .eq("user_id", context.userId)
+        .eq("token_set_enc", conn.token_set_enc);
+    }
 
     return { ok: true };
   });
@@ -824,7 +842,7 @@ Minimal UI:
       variant="outline"
       size="sm"
       onClick={() => {
-        if (!confirm(`Disconnect ${conn.tenant_name} from Xero?`)) return;
+        if (!confirm(`Disconnect ${conn.tenant_name} from Xero? Other orgs connected in the same Xero sign-in will be disconnected too.`)) return;
         disconnect.mutate({ data: { tenantId: conn.tenant_id } });
       }}
     >
