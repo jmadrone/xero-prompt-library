@@ -26,7 +26,7 @@ Use these as starting scaffolds when building a new app on a specific platform. 
 
 ### Agent skills (`SKILL.md`)
 
-Skills are long-form integration guides meant to be loaded by AI agents that support the skill format. They cover OAuth 2.0 + PKCE, encrypted token storage, granular scope selection, refresh rotation, idempotent writes, rate limits, and other production gotchas.
+Skills are long-form integration guides meant to be loaded by AI agents that support the skill format. They cover the OAuth 2.0 authorization-code flow, encrypted token storage, granular scope selection, refresh rotation, idempotent writes, rate limits, and other production gotchas.
 
 **Single-account vs multi-account:** Most platforms offer two skill variants:
 
@@ -41,10 +41,19 @@ Skills are long-form integration guides meant to be loaded by AI agents that sup
 
 | Skill | Path | Stack |
 | --- | --- | --- |
-| **Multi-tenant Xero (Python)** | [`python/SKILL.md`](python/SKILL.md) | `xero-python` + Authlib — Flask, FastAPI, Django, etc. |
+| **Multi-tenant Xero (Python)** | [`python/xero-integration-multi-tenant-python/SKILL.md`](python/xero-integration-multi-tenant-python/SKILL.md) | `xero-python` + Authlib — Flask, FastAPI, Django, etc. |
 | **Multi-tenant Xero (JavaScript/TypeScript)** | [`javascript/SKILL.md`](javascript/SKILL.md) | `xero-node` — Node.js, Next.js, Express, etc. |
 
-Both skills cover the full OAuth2 + PKCE lifecycle, per-user encrypted token storage, refresh/rotation, tenant selection, the March 2026 granular scope migration, and production API gotchas. Each skill also explains when **not** to use multi-tenant (and points to the simpler single-org Custom Connection approach instead).
+Both skills cover the full OAuth2 authorization-code lifecycle, per-user encrypted token storage, refresh/rotation, tenant selection, the granular scope migration, Xero's tier and connection limits, and production API gotchas. Each skill also explains when **not** to use multi-tenant, and points to the simpler single-org approach instead.
+
+Install a skill by linking its **whole folder** (not just `SKILL.md`), so its `references/` files load too:
+
+```bash
+ln -s "$PWD/javascript" ~/.claude/skills/xero-integration-multi-tenant
+ln -s "$PWD/python/xero-integration-multi-tenant-python" ~/.claude/skills/xero-integration-multi-tenant-python
+```
+
+**Maintaining the skills.** Each skill folder is self-contained, so `references/scopes.md` and `references/limits.md` are copies of the canonical files in `shared/references/`. Edit those, then run `scripts/sync-shared-references.sh` (`--check` fails if a copy is stale). Each skill has test prompts in `evals/evals.json`.
 
 For Lovable and Replit projects, use the platform-specific skills in those folders (see below) rather than the generic Python/JavaScript skills.
 
@@ -54,7 +63,7 @@ The library is organized by programming language and platform. Each folder may c
 
 ### 📁 **python/**
 
-- [`SKILL.md`](python/SKILL.md) — **Claude Code skill:** multi-tenant Xero integration (`xero-python` + Authlib)
+- [`xero-integration-multi-tenant-python/`](python/xero-integration-multi-tenant-python/SKILL.md) — **Claude Code skill:** multi-tenant Xero integration (`xero-python` + Authlib)
 - `ecommerce-python-django.txt` — Django e-commerce platform
 - `ecommerce-python-flask.txt` — Flask e-commerce solution
 - `payroll-django-celery.txt` — Django/Celery payroll system
@@ -139,7 +148,7 @@ Before using these prompts or skills, you'll need:
 
 These prompts and skills work well with:
 
-- **Claude Code** — Use [`python/SKILL.md`](python/SKILL.md) and [`javascript/SKILL.md`](javascript/SKILL.md) as agent skills for multi-tenant integrations
+- **Claude Code** — Use [`python/xero-integration-multi-tenant-python/SKILL.md`](python/xero-integration-multi-tenant-python/SKILL.md) and [`javascript/SKILL.md`](javascript/SKILL.md) as agent skills for multi-tenant integrations
 - **Cursor** — AI-powered code editor with skill support
 - **Lovable** — Use the Lovable-specific skills and `2026-prompt-template-lovable`
 - **Replit** — Use the Replit-specific skills and `2026-prompt-template-replit`

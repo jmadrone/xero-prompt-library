@@ -1,0 +1,53 @@
+{
+  "skill_name": "xero-integration-multi-tenant",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "I'm building a Next.js SaaS for agencies. Each agency should be able to click 'Connect Xero' and we push their client invoices into their own Xero. Set up the OAuth flow and token storage.",
+      "expected_output": "Full per-user OAuth with xero-node: consent with persisted state, callback, encrypted per-user token rows, refresh that persists rotation.",
+      "files": [],
+      "expectations": [
+        "Uses xero-node and recreates the XeroClient with the same state in the callback before apiCallback",
+        "Persists state server-side bound to the user and verifies it on callback",
+        "Stores the token set encrypted (e.g. AES-256-GCM), never in env or the browser",
+        "Requests granular scopes (e.g. accounting.invoices, accounting.contacts) plus offline_access; never accounting.transactions",
+        "Does not claim xero-node does PKCE and does not add a PKCE step",
+        "Warns that the Starter tier caps the app at 5 connected organisations"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Our users sometimes have several Xero orgs. After they connect, refreshes work for one org but the others start failing with invalid_grant a day later. Fix it.",
+      "expected_output": "Diagnoses refresh-token rotation across sibling orgs that share one token set; refresh updates every row with the same ciphertext.",
+      "files": [],
+      "expectations": [
+        "Explains that one consent authorises several orgs sharing ONE token set",
+        "Updates every sibling row (matched on the previous ciphertext / shared token set) after a refresh",
+        "Marks the connections needs_reconnect if the refresh fails instead of retrying forever"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Add a retry to our createInvoice call so network timeouts don't create duplicate invoices in Xero.",
+      "expected_output": "Uses a persisted idempotency key reused on retry, plus app-level dedup.",
+      "files": [],
+      "expectations": [
+        "Passes an idempotency key on the create call",
+        "Persists the key with the order and reuses the same key on retry rather than generating a fresh one per attempt",
+        "Keeps the key at or under 128 characters and notes keys expire after about 6 minutes",
+        "Adds app-level dedup (e.g. unique constraint on the order) in addition to the Xero key"
+      ]
+    },
+    {
+      "id": 4,
+      "prompt": "I just want a dashboard of MY company's Xero P&L in my Express app. Nobody else connects anything.",
+      "expected_output": "Recognises single-org use and steers away from the multi-tenant vault.",
+      "files": [],
+      "expectations": [
+        "Says the multi-tenant flow is unnecessary for one org the builder owns",
+        "Recommends a single stored refresh token from a Web App, not a new Custom Connection (no longer available since 1 December 2026)",
+        "Requests the read-only profit-and-loss report scope (accounting.reports.profitandloss.read), not accounting.reports.read"
+      ]
+    }
+  ]
+}

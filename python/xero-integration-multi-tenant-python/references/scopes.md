@@ -1,6 +1,8 @@
+<!-- Generated from shared/references/scopes.md. Edit that file, then run scripts/sync-shared-references.sh. -->
+
 # Xero OAuth2 scopes for the Accounting API
 
-Source of truth (re-check — assignments change):
+Source of truth (re-check — assignments and dates change):
 https://developer.xero.com/documentation/guides/oauth2/scopes
 
 ## Rules
@@ -24,14 +26,18 @@ https://developer.xero.com/documentation/guides/oauth2/scopes
 
 ## Granular scopes replaced the broad ones — always prefer granular
 
-Xero replaced **broad** Accounting scopes with **granular** ones:
+Xero is replacing the **broad** Accounting scopes with **granular** ones:
 
-- Apps created **on or after 2 March 2026** only have granular scopes. Requesting a broad
-  scope returns an `invalid scope` error.
-- Apps created **before** that were assigned granular scopes by end of April 2026 and can mix
-  broad + granular until **13 September 2027**, when broad scopes stop working.
-- Granular scopes are **not** applied to existing tokens — each user must re-authorise with
-  the updated consent URL.
+- **Web and mobile/desktop apps created on or after 2 March 2026** only have granular
+  scopes. Requesting a broad scope returns an `invalid scope` error.
+- **Apps created before 2 March 2026** were also assigned the granular scopes, and can keep
+  using broad scopes that are already in their configuration until **13 September 2027**.
+  After that date broad scopes stop working.
+- **Custom Connections** created from **29 April 2026** use granular scopes. From
+  **1 December 2026** Xero no longer lets you create new Custom Connection apps or buy new
+  Custom Connection subscriptions.
+- Granular scopes are **not** applied to existing tokens. Each user must re-authorise with
+  an updated consent URL before their token carries the new scopes.
 
 Use `accounting.invoices`, **not** `accounting.transactions`.
 
@@ -63,16 +69,15 @@ What each granular scope covers (`.read` variants are the same but GET-only):
 
 ### `accounting.journals.read` is premium
 
-Since the March 2026 pricing model, the Journals endpoint (`GET /Journals`) is restricted to
-the **Advanced tier and above**, requires Xero approval of the use case, and a security
-assessment. Don't design a multi-tenant product around Journals unless the user has
-confirmed they are on (or budgeting for) that tier. For most ledger-level needs, the
-`accounting.reports.*.read` scopes or `accounting.manualjournals.read` are the accessible
-route.
+The Journals endpoint (`GET /Journals`) is a **premium** endpoint: it is only available to
+apps on the **Advanced tier and above**, and needs Xero to approve the use case. Don't design
+a product around Journals unless the user has confirmed they are on (or budgeting for) that
+tier — see `limits.md`. For most ledger-level needs, the `accounting.reports.*.read` scopes
+or `accounting.manualjournals.read` are the accessible route.
 
 ## Typical scope sets
 
-Invoicing SaaS:
+Invoicing app:
 ```
 openid profile email offline_access accounting.contacts accounting.invoices
 ```

@@ -1,6 +1,6 @@
 ---
 name: xero-integration-multi-account
-description: Multi-tenant Xero on Lovable Cloud (TanStack Start + Lovable Cloud Postgres) — each customer connects their own Xero organisation and the app acts as that customer. Covers OAuth 2 (authorize → callback → refresh) with rotating refresh tokens, per-user encrypted token storage, scope selection (granular > broad), idempotent writes, sibling-row refresh, reconnect UX, and the Lovable-specific traps around iframe preview, host mapping, and redirect URIs.
+description: Multi-tenant Xero on Lovable Cloud (TanStack Start + Lovable Cloud Postgres) — each customer connects their own Xero organisation and the app acts as that customer. Use whenever a Lovable project needs a "Connect your Xero" button for its users, or the user asks to add Xero, Xero OAuth, or invoice/contact sync to a Lovable app where each customer has their own Xero — even if they don't say multi-tenant. Covers OAuth 2 (authorize → callback → refresh) with rotating refresh tokens, per-user encrypted token storage, scope selection (granular > broad), idempotent writes, sibling-row refresh, reconnect UX, and the Lovable-specific traps around iframe preview, host mapping, and redirect URIs. If the app only ever uses the builder's own Xero org, use `xero-integration-single-account` instead.
 ---
 
 # Multi-account / multi-tenant Xero (each user connects their own Xero)
@@ -24,6 +24,15 @@ customer**, with **their** tokens.
 > returns several *organisations* under ONE login — that's still one principal,
 > still single-account. Multi-tenant = many *separate* Xero logins, one per
 > customer.
+
+**Where to look next**
+
+| Need | Read |
+| --- | --- |
+| Which scopes to request, broad → granular mapping, migration dates | `references/scopes.md` |
+| Tiers, the 5-org Starter cap, premium endpoints (Journals), egress, rate-limit numbers | `references/limits.md` |
+| Dates, money, tax, idempotency rules, contacts, invoice status, other API gotchas | `references/gotchas.md` |
+| The `xeroDisconnect` server function and Disconnect button (§7) | `references/disconnect.md` |
 
 ## Where this code runs in Lovable
 
@@ -166,6 +175,11 @@ In the Xero developer portal (developer.xero.com) create a **Web app** OAuth2 ap
 - Decide your scopes (see **Scopes** next). You MUST include **`offline_access`**
   or Xero returns no refresh token. Do not ask the user what scopes to use - set
   the appropriate scopes for the integration to function.
+- Know the commercial ceiling **before building**: new apps start on the **Starter tier,
+  capped at 5 connected organisations** (and 1,000 API calls per org per day). Going beyond
+  that means a paid tier and App Partner certification, which takes weeks to months. Tell
+  the user this up front — it decides whether multi-tenant is viable for them. Details in
+  `references/limits.md`.
 
 Store in Lovable Cloud secrets:
 - `XERO_CLIENT_ID`, `XERO_CLIENT_SECRET`
@@ -187,78 +201,28 @@ refresh**, so it must live in a **mutable** store (the database).
 
 ## Scopes
 
-Scopes are **additive** — request the minimum and re-run consent to add more later.
-You **cannot** widen scope on an existing token; the user must re-consent. To get
-a refresh token at all you must include `offline_access`.
+Full tables (granular vs broad, what each scope grants, migration dates, typical sets) are
+in `references/scopes.md`. The rules you need while writing code:
 
-(This table is identical to the single-account skill — keep the two in sync if
-Xero's assignments change.)
+- Include **`offline_access`** or Xero returns no refresh token.
+- Use the **granular** scopes — `accounting.invoices`, not `accounting.transactions`.
+  Apps created since 2 March 2026 get `invalid scope` for broad scopes, and broad scopes
+  stop working for older apps on 13 September 2027.
+- **Read vs write is decided up front.** `.read` scopes are GET-only, and a scope can't be
+  widened on an existing token: a missing write scope means a 403 on the first POST and
+  every connected user going back through consent.
+- `accounting.journals.read` (the Journals endpoint) is **premium** — Advanced tier and up.
+  Don't build on it unless the user has confirmed the tier (`references/limits.md`).
 
-### User / OpenID scopes (identity)
+A typical invoicing app wants:
 
-| Scope | Description |
-| --- | --- |
-| `offline_access` | required for a refresh token (offline connection) |
-| `openid` | use the user's identity |
-| `profile` | first name, last name, full name, Xero user id |
-| `email` | email address |
-
-### Accounting API — prefer granular scopes
-
-Xero is replacing **broad** scopes with **granular** ones. Since **March 2026** all
-new and existing Web/PKCE apps are assigned granular scopes; custom connections
-since **29 April 2026**. Broad scopes keep working for apps that already used them
-only until **September 2027**. **Always prefer the granular scopes** — use
-`accounting.invoices`, NOT `accounting.transactions`.
-
-Deprecated broad scope → the granular scopes that replace it:
-
-| Deprecated (broad) | New granular scopes |
-| --- | --- |
-| `accounting.transactions` | `accounting.invoices`, `accounting.payments`, `accounting.banktransactions`, `accounting.manualjournals` |
-| `accounting.transactions.read` | `accounting.invoices.read`, `accounting.payments.read`, `accounting.banktransactions.read`, `accounting.manualjournals.read` |
-| `accounting.reports.read` | `accounting.reports.aged.read`, `accounting.reports.balancesheet.read`, `accounting.reports.banksummary.read`, `accounting.reports.budgetsummary.read`, `accounting.reports.executivesummary.read`, `accounting.reports.profitandloss.read`, `accounting.reports.trialbalance.read`, `accounting.reports.taxreports.read` |
-
-What each granular scope covers (read variants are the same but GET-only):
-
-| Scope | Grants |
-| --- | --- |
-| `accounting.invoices` | Invoices, CreditNotes, Quotes, PurchaseOrders, RepeatingInvoices, LinkedTransactions, Items |
-| `accounting.payments` | Payments, BatchPayments, Overpayments, Prepayments |
-| `accounting.banktransactions` | BankTransactions, BankTransfers |
-| `accounting.manualjournals` | ManualJournals |
-| `accounting.reports.*.read` | the matching report only (balancesheet, profitandloss, trialbalance, taxreports = GSTReport/BASReport, etc.) |
-
-### Accounting scopes that were never broad (use as-is)
-
-| Scope | Grants |
-| --- | --- |
-| `accounting.settings` / `accounting.settings.read` | Accounts, BrandingThemes, Currencies, Items, InvoiceReminders, Organisation, TaxRates, TrackingCategories, Users |
-| `accounting.contacts` / `accounting.contacts.read` | Contacts, ContactGroups |
-| `accounting.attachments` / `accounting.attachments.read` | attachments across most resources |
-| `accounting.journals.read` | Journals (general ledger) |
-| `accounting.budgets.read` | Budgets |
-
-**Read vs write — choose deliberately; you can't change it later without
-re-consent.** The `.read` scopes are GET-only. If your app **creates or modifies**
-anything (invoices, contacts, payments), you must request the **write** (non-`.read`)
-scope for each. Shipping a read-only token and then calling `POST /Invoices` fails
-at runtime with a 403 / insufficient-scope error — and because scopes **cannot be
-widened on an existing token**, the only fix is to send every connected customer
-back through the whole consent flow. So decide up front: read, write, or both.
-
-A typical invoicing SaaS therefore wants:
 ```
 openid profile email offline_access accounting.contacts accounting.invoices
 ```
 
-Store this string in the `XERO_SCOPES` secret (space-separated). **Make the
-`XERO_SCOPES` fallback in your shared Xero config match your intent** — an
-all-`.read` default will silently hand every customer a read-only token if the
-secret is missing, and your first write will 403.
-
-Source of truth (re-check periodically — dates and assignments change):
-https://developer.xero.com/documentation/guides/oauth2/scopes
+Store this string in the `XERO_SCOPES` secret (space-separated). **Make the `XERO_SCOPES`
+fallback in your shared Xero config match your intent** — an all-`.read` default silently
+hands every customer a read-only token if the secret is missing, and the first write 403s.
 
 ## 2. Per-user token store (encrypted, RLS-locked)
 
@@ -450,10 +414,10 @@ export const xeroStart = createServerFn({ method: "POST" })
 
 > **Why no PKCE here.** Your server functions can hold the client secret, so the
 > standard confidential web-app flow is correct: the **secret** authenticates the
-> token exchange and `state` covers CSRF. PKCE exists for public clients that
-> *can't* keep a secret (mobile/SPA); bolting it onto a confidential server flow
-> adds a `code_verifier` you'd have to persist across the two stateless
-> invocations for no security gain. Don't use PKCE for this — secret + `state`.
+> token exchange and `state` covers CSRF. Xero documents PKCE only for its
+> mobile/desktop app type, which has no secret. A Web app uses the standard
+> code flow, so don't add PKCE here — secret + `state`, the same as the other
+> Xero skills in this library.
 
 ### Click handler — iframe rule
 
@@ -737,7 +701,7 @@ needed — the CTA runs the very same connect flow as the first-time hookup.
 
 Mark `needs_reconnect` *proactively*, not only after a failed refresh: a refresh
 token unused for 60 days dies silently, so a low-traffic customer can read as
-"connected" yet be broken. A scheduled keep-alive refresh (see gotchas) plus this
+"connected" yet be broken. A scheduled keep-alive refresh (see `references/gotchas.md`) plus this
 banner keeps the displayed state honest.
 
 Also read `?error=…&detail=…` from the URL on the post-callback landing page
@@ -780,77 +744,8 @@ not polish:
    - Confirm with the user first — this is destructive and requires re-consent
      to reverse.
 
-```ts
-// src/lib/xero-disconnect.functions.ts
-import { createServerFn } from "@tanstack/react-start";
-import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
-import { z } from "zod";
-import { XERO, basicAuth } from "./xero-config";
-
-export const xeroDisconnect = createServerFn({ method: "POST" })
-  .middleware([requireSupabaseAuth])
-  .inputValidator((d) => z.object({ tenantId: z.string() }).parse(d))
-  .handler(async ({ data, context }) => {
-    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { decrypt } = await import("./server/crypto.server");
-
-    const { data: conn } = await supabaseAdmin
-      .from("xero_connections")
-      .select("token_set_enc")
-      .eq("user_id", context.userId)
-      .eq("tenant_id", data.tenantId)
-      .maybeSingle();
-
-    if (conn?.token_set_enc) {
-      try {
-        const tokenSet = JSON.parse(decrypt(conn.token_set_enc));
-        await fetch("https://identity.xero.com/connect/revocation", {
-          method: "POST",
-          headers: {
-            Authorization: `Basic ${basicAuth(process.env.XERO_CLIENT_ID!, process.env.XERO_CLIENT_SECRET!)}`,
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: new URLSearchParams({ token: tokenSet.refresh_token }),
-        });
-      } catch (e) {
-        console.warn("[xero] revocation failed (continuing with local delete)", e);
-      }
-    }
-
-    // Revocation killed the token for EVERY org this consent authorised, so delete all
-    // sibling rows (matched on the shared ciphertext), not just this tenant — otherwise
-    // the siblings keep a dead token and still look "connected".
-    if (conn?.token_set_enc) {
-      await supabaseAdmin
-        .from("xero_connections")
-        .delete()
-        .eq("user_id", context.userId)
-        .eq("token_set_enc", conn.token_set_enc);
-    }
-
-    return { ok: true };
-  });
-```
-
-Minimal UI:
-
-```tsx
-{connected && (
-  <div className="flex items-center gap-2">
-    <Badge variant="secondary">Connected: {conn.tenant_name}</Badge>
-    <Button
-      variant="outline"
-      size="sm"
-      onClick={() => {
-        if (!confirm(`Disconnect ${conn.tenant_name} from Xero? Other orgs connected in the same Xero sign-in will be disconnected too.`)) return;
-        disconnect.mutate({ data: { tenantId: conn.tenant_id } });
-      }}
-    >
-      Disconnect
-    </Button>
-  </div>
-)}
-```
+Copy the server function and the minimal UI from `references/disconnect.md` — it
+implements the revoke-then-delete-siblings order above.
 
 A "Connected" badge with no org name and no way to unlink is an incomplete
 integration — do not ship without both.
@@ -858,90 +753,25 @@ integration — do not ship without both.
 
 
 
-## Date + money + tax normalisation
+## Production gotchas — read `references/gotchas.md` before any write
 
-- **Dates.** Calling REST directly, responses contain Xero's Microsoft-JSON date
-  form (`/Date(1518685950940+0000)/`), which `new Date()` can't parse. Normalise
-  incoming dates and emit ISO 8601; send dates as `YYYY-MM-DD`.
+The details and code are in `references/gotchas.md`. These are the ones that silently
+corrupt books rather than error:
 
-  ```ts
-  export function normalizeXeroDate(v: unknown): Date | null {
-    if (v == null) return null;
-    if (v instanceof Date) return isNaN(v.getTime()) ? null : v;
-    if (typeof v === "string") {
-      const m = v.match(/\/Date\((-?\d+)([+-]\d{4})?\)\//);
-      const d = m ? new Date(Number(m[1])) : new Date(v);
-      return isNaN(d.getTime()) ? null : d;
-    }
-    return null;
-  }
-  ```
+- **Tax is each org's, not yours — and it varies per customer.** `Total` / `AmountDue` can exceed your line sum; the `UnitAmount`
+  you sent is still right, so don't "fix" it.
+- **Contacts aren't deduplicated by email.** Look up by email or `ContactID` and reuse it,
+  or every invoice creates a new contact.
+- **Idempotency keys** (max 128 chars) expire after ~6 minutes and cache errors too.
+  Persist the key with the record and reuse it on retry; dedup the order itself in your
+  own database as well.
+- **Always send the tenant id explicitly.** There is no implicit "current org".
+- **Raw REST dates** come back as `/Date(…)/`; send dates as `YYYY-MM-DD`.
 
-- **Money.** Send numbers, not formatted currency strings. Control rounding with
-  the `unitdp` query param (up to 4). Postgres `numeric` comes back as strings via the
-  Supabase client — convert to numbers before any client-side parse. `AmountDue` is a
-  number.
+Tiers, the Starter connection cap, premium endpoints and rate-limit numbers are in
+`references/limits.md`.
 
-- **Tax is the org's, not yours.** Each connected organisation applies **its own**
-  tax config, so `AmountDue` / `Total` may exceed the sum of your line amounts
-  (e.g. 15% GST turns a 2495 line into 2869.25). The `UnitAmount` you posted is
-  still correct — don't "fix" the discrepancy. Set `LineAmountTypes` (`Exclusive`,
-  `Inclusive`, `NoTax`) deliberately if you need control. **In multi-tenant this
-  varies per customer** — never hard-code a tax assumption; whatever each org
-  returns is correct for that org.
-
-## Idempotency (avoid duplicate writes)
-
-Defend at two layers.
-
-**Layer 1 — app level:** dedup the logical action (a stable order id, a unique
-constraint) so a double-submit never reaches Xero twice; upsert contacts by email
-(see gotchas).
-
-**Layer 2 — Xero idempotency:** pass an `Idempotency-Key` header on mutating calls.
-Xero caches the first response and replays it for repeats with the same key.
-
-Rules that bite:
-- **Only POST/PUT/PATCH** honour the key; ignored on GET.
-- **Max 128 chars.** A single `crypto.randomUUID()` (36) is plenty.
-- **Keys expire after ~6 minutes** — they protect transient retries, not long-term
-  dedup (that's Layer 1).
-- **Same key + a different request → `400`.** Persist the key with the record and
-  reuse the identical request when retrying.
-- **Errors are cached too.** A keyed request that errored replays the cached error
-  on retry; to recover, GET to check whether the resource was actually created,
-  and if not, retry with a **new** key.
-
-When a user *re-submits* a previously **failed** order later, mint a **new** key —
-but first GET to confirm no invoice was actually created, so you don't duplicate
-one that silently succeeded.
-
-## Other Xero gotchas (these bite in production)
-
-- **`offline_access` is mandatory for refresh.** Omit it and the access token dies
-  in ~30 min with no way to refresh — the user must re-consent.
-- **Token lifetimes:** access token ~30 min; refresh token ~60 days and **rotates
-  on every refresh**. Persist the new refresh token each time or the next refresh
-  fails. A refresh token also dies if unused for 60 days — low-traffic customers
-  hit this; consider a scheduled keep-alive refresh per connection.
-- **Always send `Xero-Tenant-Id`** on every API call. There is no implicit "current
-  org." With multiple connected orgs, the wrong id silently writes to the wrong
-  company's books.
-- **Re-fetch `/connections` periodically**, not just at callback — the connected
-  org list can change as users add/remove orgs.
-- **Contacts aren't deduplicated by email.** Posting an invoice with a new contact
-  name creates a NEW contact each time. Look up by email/`ContactID` via
-  `GET /Contacts` and reuse the id; otherwise you litter the org with duplicates.
-- **Invoice status flow:** `DRAFT` → `SUBMITTED` → `AUTHORISED`; only `AUTHORISED`
-  are real receivables and expose an online payment URL. Use `ACCREC` (sales) vs
-  `ACCPAY` (bills) correctly.
-- **Rate limits (per tenant):** ~60 calls/minute, 5,000/day, plus an app-wide
-  per-minute cap and ~5 concurrent requests. On **429** read `Retry-After` and
-  back off — multi-tenant apps hit this fast when looping over orgs. Spread/queue
-  calls per tenant.
-- **`summarizeErrors=false`** on batch creates returns per-item validation errors.
-
-### Lovable / TanStack Start gotchas
+## Lovable / TanStack Start gotchas
 
 - **The callback MUST live under `src/routes/api/public/`.** That prefix bypasses
   Lovable's published-site auth gate; anywhere else, Xero's redirect lands on a

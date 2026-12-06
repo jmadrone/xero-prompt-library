@@ -12,24 +12,12 @@ Contents:
 
 ---
 
-## 1. Tier, connection and egress limits (commercial, since 2 March 2026)
+## 1. Tier, connection and egress limits
 
-These decide whether a multi-tenant product is viable at all, so raise them with the user
-early. Verify current numbers at https://developer.xero.com/pricing.
-
-- **Starter tier (free) is capped at 5 connected organisations.** Every new app starts
-  here. To connect more, the app moves to a paid tier (Core / Plus / Advanced / Enterprise)
-  and goes through **App Partner certification**. Certification takes weeks-to-months and
-  has technical checkpoints (Sign in with Xero, error handling, rate-limit handling, etc.).
-- End users can also only install a limited number of **uncertified** apps per org.
-- Tiers meter **data egress** (GB downloaded from Xero per month) with overage charges.
-  A poll-everything sync architecture gets expensive fast. Prefer **webhooks** for change
-  notification and `If-Modified-Since` / `where` filters for delta reads (section 4).
-- **Journals** (`GET /Journals`) and XPM are **premium endpoints** — Advanced tier or above
-  plus approval and a security assessment.
-- Disconnecting stale connections (`DELETE /connections/{id}`) reduces the connection count
-  that drives your tier — build the disconnect path (SKILL.md section 7) and encourage users
-  to use it.
+See `limits.md` — the 5-org Starter cap, certification, premium endpoints (Journals),
+egress metering and the rate-limit numbers. Raise them with the user before building: they
+decide whether a multi-tenant product is viable. Build the disconnect path (SKILL.md
+section 7) so stale connections stop counting toward your tier.
 
 ## 2. Tokens and tenants
 
@@ -54,9 +42,9 @@ early. Verify current numbers at https://developer.xero.com/pricing.
 
 ## 3. Rate limits
 
-Per **tenant** (connection): **60 calls/minute**, **5,000 calls/day**. App-wide: an
-additional per-minute cap across all tenants, and a **5 concurrent requests** cap.
-Multi-tenant apps hit the app-wide caps fast when looping over orgs.
+The numbers (per-tenant minute/day caps, which differ on the Starter tier, the concurrency
+cap and the app-wide cap) are in `limits.md`. Multi-tenant apps hit the app-wide cap fast
+when looping over orgs.
 
 - On **429**, read the `Retry-After` header (seconds) and back off. `xero-python` raises
   `HTTPStatusException`; the header is on `e.headers` / the response.

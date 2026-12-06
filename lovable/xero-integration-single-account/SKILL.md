@@ -1,6 +1,6 @@
 ---
 name: xero-integration-single-account
-description: Connect ONE Xero organisation that you own to a Lovable Cloud (TanStack Start + Lovable Cloud Postgres) app, so every visitor sees the same books through your single connection. Covers OAuth 2 (authorize → callback → refresh) with rotating refresh tokens, encrypted token storage, scope selection (granular > broad), idempotent writes, and the Lovable-specific traps around iframe preview, host mapping, and redirect URIs.
+description: Connect ONE Xero organisation that you own to a Lovable Cloud (TanStack Start + Lovable Cloud Postgres) app, so every visitor sees the same books through your single connection. Use whenever a Lovable project shows or writes data from the builder's own Xero — a dashboard over your books, a single-merchant store pushing invoices, a back-office tool — or the user asks to "add Xero" or "connect my Xero" to a Lovable app. If each customer connects their own Xero, use `xero-integration-multi-account` instead. Covers OAuth 2 (authorize → callback → refresh) with rotating refresh tokens, encrypted token storage, scope selection (granular > broad), idempotent writes, and the Lovable-specific traps around iframe preview, host mapping, and redirect URIs.
 ---
 
 # Single-account Xero (you connect one Xero org you own)
@@ -17,6 +17,14 @@ connection. There are no per-user Xero accounts.
 >   store, a back-office tool, a prototype. **This skill.**
 > - **Many — one per customer.** Each end user links *their own* Xero. Stop and
 >   use **`xero-integration-multi-account`** instead.
+
+**Where to look next**
+
+| Need | Read |
+| --- | --- |
+| Which scopes to request, broad → granular mapping, migration dates | `references/scopes.md` |
+| Tiers, the 5-org Starter cap, premium endpoints (Journals), egress, rate-limit numbers | `references/limits.md` |
+| Dates, money, tax, idempotency rules, contacts, invoice status, other API gotchas | `references/gotchas.md` |
 
 ## Where this code runs in Lovable
 
@@ -138,6 +146,9 @@ In the Xero developer portal (developer.xero.com) create a **Web app** OAuth2 ap
 - Decide your scopes (see **Scopes** next). You MUST include **`offline_access`**
   or Xero returns no refresh token. Do not ask the user what scopes to use - set
   the appropriate scopes for the integration to function.
+- Single-org apps have their own pricing (https://developer.xero.com/single-org-app-pricing).
+  The 5-connection Starter cap isn't your constraint, but **premium endpoints** (Journals)
+  and the Starter tier's lower daily rate limit still are — see `references/limits.md`.
 
 Store in Lovable Cloud secrets:
 - `XERO_CLIENT_ID`, `XERO_CLIENT_SECRET`
@@ -156,70 +167,27 @@ refresh** and lives in the database (a mutable store), never in a secret.
 
 ## Scopes
 
-Scopes are **additive** — request the minimum and re-run consent to add more later.
-You **cannot** widen scope on an existing token; you must re-consent. To get a
-refresh token at all you must include `offline_access`.
+Full tables (granular vs broad, what each scope grants, migration dates, typical sets) are
+in `references/scopes.md`. The rules you need while writing code:
 
-### User / OpenID scopes (identity)
+- Include **`offline_access`** or Xero returns no refresh token.
+- Use the **granular** scopes — `accounting.invoices`, not `accounting.transactions`.
+  Apps created since 2 March 2026 get `invalid scope` for broad scopes, and broad scopes
+  stop working for older apps on 13 September 2027.
+- **Read vs write is decided up front.** `.read` scopes are GET-only, and a scope can't be
+  widened on an existing token: a missing write scope means a 403 on the first POST and
+  every connected user going back through consent.
+- `accounting.journals.read` (the Journals endpoint) is **premium** — Advanced tier and up.
+  Don't build on it unless the user has confirmed the tier (`references/limits.md`).
 
-| Scope | Description |
-| --- | --- |
-| `offline_access` | required for a refresh token (offline connection) |
-| `openid` | use the user's identity |
-| `profile` | first name, last name, full name, Xero user id |
-| `email` | email address |
+A typical invoicing app wants:
 
-### Accounting API — prefer granular scopes
-
-Xero is replacing **broad** scopes with **granular** ones. Since **March 2026** all
-new and existing Web/PKCE apps are assigned granular scopes; custom connections
-since **29 April 2026**. Broad scopes keep working for apps that already used them
-only until **September 2027**. **Always prefer the granular scopes.**
-
-Deprecated broad scope → the granular scopes that replace it:
-
-| Deprecated (broad) | New granular scopes |
-| --- | --- |
-| `accounting.transactions` | `accounting.invoices`, `accounting.payments`, `accounting.banktransactions`, `accounting.manualjournals` |
-| `accounting.transactions.read` | `accounting.invoices.read`, `accounting.payments.read`, `accounting.banktransactions.read`, `accounting.manualjournals.read` |
-| `accounting.reports.read` | `accounting.reports.aged.read`, `accounting.reports.balancesheet.read`, `accounting.reports.banksummary.read`, `accounting.reports.budgetsummary.read`, `accounting.reports.executivesummary.read`, `accounting.reports.profitandloss.read`, `accounting.reports.trialbalance.read`, `accounting.reports.taxreports.read` |
-
-What each granular scope covers:
-
-| Scope | Grants |
-| --- | --- |
-| `accounting.invoices` | Invoices, CreditNotes, Quotes, PurchaseOrders, RepeatingInvoices, LinkedTransactions, Items |
-| `accounting.payments` | Payments, BatchPayments, Overpayments, Prepayments |
-| `accounting.banktransactions` | BankTransactions, BankTransfers |
-| `accounting.manualjournals` | ManualJournals |
-| `accounting.reports.*.read` | the matching report only |
-
-### Scopes that were never broad (use as-is)
-
-| Scope | Grants |
-| --- | --- |
-| `accounting.settings` / `.read` | Accounts, BrandingThemes, Currencies, Items, InvoiceReminders, Organisation, TaxRates, TrackingCategories, Users |
-| `accounting.contacts` / `.read` | Contacts, ContactGroups |
-| `accounting.attachments` / `.read` | attachments across most resources |
-| `accounting.journals.read` | Journals (general ledger) |
-| `accounting.budgets.read` | Budgets |
-
-**Read vs write — choose deliberately; you can't change it later without
-re-consent.** `.read` scopes are GET-only. Write scopes (no `.read` suffix) are
-needed for any POST/PUT. Mismatched scope → 403 at runtime and the only fix is
-to send the user through consent again.
-
-Read-only dashboard:
-```
-openid profile email offline_access accounting.contacts.read accounting.invoices.read accounting.reports.profitandloss.read
-```
-
-Write / invoicing app:
 ```
 openid profile email offline_access accounting.contacts accounting.invoices
 ```
 
-Source: https://developer.xero.com/documentation/guides/oauth2/scopes
+Store this string in the `XERO_SCOPES` secret (space-separated), and make the code's
+fallback match your intent — an all-`.read` default gives you a read-only token.
 
 ## 2. Token store (one encrypted row, RLS-locked)
 
@@ -628,66 +596,25 @@ connected yet" and the user has no idea anything happened.
 
 
 
-## Date + money + tax normalisation
+## Production gotchas — read `references/gotchas.md` before any write
 
-- **Dates.** REST returns `/Date(1518685950940+0000)/`. Normalise to ISO; send
-  dates as `YYYY-MM-DD`.
+The details and code are in `references/gotchas.md`. These are the ones that silently
+corrupt books rather than error:
 
-  ```ts
-  export function normalizeXeroDate(v: unknown): Date | null {
-    if (v == null) return null;
-    if (v instanceof Date) return isNaN(v.getTime()) ? null : v;
-    if (typeof v === "string") {
-      const m = v.match(/\/Date\((-?\d+)([+-]\d{4})?\)\//);
-      const d = m ? new Date(Number(m[1])) : new Date(v);
-      return isNaN(d.getTime()) ? null : d;
-    }
-    return null;
-  }
-  ```
+- **Tax is your org's, not your code's.** `Total` / `AmountDue` can exceed your line sum; the `UnitAmount`
+  you sent is still right, so don't "fix" it.
+- **Contacts aren't deduplicated by email.** Look up by email or `ContactID` and reuse it,
+  or every invoice creates a new contact.
+- **Idempotency keys** (max 128 chars) expire after ~6 minutes and cache errors too.
+  Persist the key with the record and reuse it on retry; dedup the order itself in your
+  own database as well.
+- **Always send the tenant id explicitly.** There is no implicit "current org".
+- **Raw REST dates** come back as `/Date(…)/`; send dates as `YYYY-MM-DD`.
 
-- **Money.** Numbers, not formatted strings. Control rounding with `unitdp` (≤4).
-  Postgres `numeric` comes back as strings via the Supabase client — convert before parse.
+Tiers, the Starter connection cap, premium endpoints and rate-limit numbers are in
+`references/limits.md`.
 
-- **Tax is your org's.** Your org's tax config is applied to invoices, so
-  `AmountDue` / `Total` may exceed line amounts (e.g. 15% GST turns 2495 into
-  2869.25). The `UnitAmount` you posted is still correct — don't "fix" the
-  discrepancy. Set `LineAmountTypes` (`Exclusive`/`Inclusive`/`NoTax`) deliberately.
-
-## Idempotency (avoid duplicate writes)
-
-Two layers.
-
-**Layer 1 — app level:** dedup the logical action (stable order id, unique
-constraint) so a double-submit never reaches Xero twice; upsert contacts by email.
-
-**Layer 2 — Xero idempotency:** `Idempotency-Key` header on mutating calls.
-
-Rules that bite:
-- Only POST/PUT/PATCH honour the key; ignored on GET.
-- Max 128 chars. A `crypto.randomUUID()` (36) is plenty.
-- Keys expire after ~6 minutes — protects retries, not long-term dedup.
-- Same key + different request → `400`. Persist the key and replay identically.
-- Errors are cached too. To recover after an errored keyed request, GET to check
-  whether the resource was created, then retry with a **new** key.
-
-## Other Xero gotchas
-
-- **`offline_access` is mandatory for refresh.** Omit it → access token dies in
-  ~30 min with no recovery.
-- **Token lifetimes:** access ~30 min; refresh ~60 days and **rotates on every
-  refresh** — persist or break. Refresh dies if unused for 60 days.
-- **Always send `Xero-Tenant-Id`** on every API call — there is no implicit org.
-- **Contacts aren't deduplicated by email.** Look up by email/`ContactID` via
-  `GET /Contacts` and reuse the id.
-- **Invoice status flow:** `DRAFT` → `SUBMITTED` → `AUTHORISED`; only
-  `AUTHORISED` are real receivables and expose `OnlineInvoiceUrl`. Use `ACCREC`
-  (sales) vs `ACCPAY` (bills) correctly.
-- **Rate limits:** ~60/min, 5,000/day, ~5 concurrent. On **429** read
-  `Retry-After` and back off.
-- **`summarizeErrors=false`** on batch creates returns per-item errors.
-
-### Lovable / TanStack Start gotchas
+## Lovable / TanStack Start gotchas
 
 - **Callback MUST live under `src/routes/api/public/`** — that prefix bypasses
   Lovable's published-site auth gate.

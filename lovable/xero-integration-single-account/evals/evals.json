@@ -1,0 +1,36 @@
+{
+  "skill_name": "xero-integration-single-account",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Connect my company's Xero to my Lovable dashboard so my team can see unpaid invoices.",
+      "expected_output": "Single-account flow with admin-gated connect, one encrypted row, read scopes.",
+      "files": [],
+      "expectations": [
+        "Uses the single-account flow (one stored connection), not per-user token rows",
+        "Gates xeroStart so only an admin can connect",
+        "Requests read-only scopes such as accounting.invoices.read plus offline_access",
+        "Puts the callback under src/routes/api/public/"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "I connected Xero to my Lovable app but now I have two orgs in Xero and the app errors.",
+      "expected_output": "Handles multiple connected orgs explicitly.",
+      "files": [],
+      "expectations": [
+        "Explains the callback stores one row per ORGANISATION tenant",
+        "Requires a tenantId when several orgs are connected instead of picking one silently"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Each of my customers should connect their own Xero in my Lovable app.",
+      "expected_output": "Routes to the multi-account skill.",
+      "files": [],
+      "expectations": [
+        "Says this is the multi-account case and points to xero-integration-multi-account instead of building the single-account flow"
+      ]
+    }
+  ]
+}

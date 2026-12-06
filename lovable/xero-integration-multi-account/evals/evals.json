@@ -1,0 +1,41 @@
+{
+  "skill_name": "xero-integration-multi-account",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "In my Lovable app, each of my users should connect their own Xero so we can send invoices on their behalf. Build it.",
+      "expected_output": "Full Lovable multi-account flow: pre-flight, xeroStart gated by auth, public callback route, encrypted RLS-locked rows, reconnect + disconnect UX.",
+      "files": [],
+      "expectations": [
+        "Puts the callback under src/routes/api/public/",
+        "Gates xeroStart with requireSupabaseAuth and persists state in the database",
+        "Resolves the redirect URI from window.location.origin through a resolver, not request.url",
+        "Generates TOKEN_ENC_KEY with length 44 so it decodes to 32 bytes",
+        "Checks the /connections response and keeps only ORGANISATION tenants",
+        "Shows the connected org name and a Disconnect button that revokes then deletes sibling rows",
+        "Does not use PKCE",
+        "Requests granular scopes (e.g. accounting.invoices, accounting.contacts) plus offline_access; never accounting.transactions"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "The Connect Xero button in my Lovable preview just shows a blank white page.",
+      "expected_output": "Diagnoses the iframe framing restriction.",
+      "files": [],
+      "expectations": [
+        "Explains Xero's login refuses to be framed in the editor preview iframe",
+        "Opens consent in a new tab synchronously inside the click handler before awaiting the URL"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Users with two Xero orgs click Disconnect on one org and the other one breaks. What's going on?",
+      "expected_output": "Explains revocation kills the shared token set; delete/disconnect all siblings and warn in the confirm dialog.",
+      "files": [],
+      "expectations": [
+        "Explains that both orgs share one token set from one consent, so revoking it disconnects both",
+        "Deletes all rows sharing the token_set_enc and tells the user in the confirmation that sibling orgs disconnect too"
+      ]
+    }
+  ]
+}

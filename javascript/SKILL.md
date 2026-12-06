@@ -1,6 +1,6 @@
 ---
 name: xero-integration-multi-tenant
-description: Build a MULTI-TENANT Xero integration where EACH end user of the app connects THEIR OWN Xero organisation, with their own access + refresh tokens. Use whenever building a multi-tenant SaaS on Xero — every customer authorizes their own Xero and the app acts as that customer. Covers the full OAuth2 + PKCE lifecycle with the official `xero-node` SDK, per-user encrypted token storage, refresh/rotation, tenant selection, scopes (including the granular-scope migration), and the Xero API gotchas that bite in production (date/money/tax normalisation, idempotent writes, rate limits). Read this BEFORE writing any multi-tenant Xero code. If instead the app talks to a SINGLE Xero org that the builder owns, do NOT use this flow — see "Do you actually need this?" at the top for the much simpler single-tenant approach.
+description: Build a MULTI-TENANT Xero integration in JavaScript/TypeScript (Node, Next.js, Express, NestJS) where EACH end user connects THEIR OWN Xero organisation, with their own access + refresh tokens. Use whenever writing JS/TS that talks to Xero for many customers — a SaaS, marketplace app, or anything with a "connect your Xero" button — even if the user just says "add Xero", "Xero OAuth" or "sync invoices to Xero" without saying multi-tenant. Covers the full OAuth2 authorization-code lifecycle with the official `xero-node` SDK, per-user encrypted token storage, refresh/rotation, tenant selection, scopes (including the granular-scope migration), and the Xero API gotchas that bite in production (date/money/tax normalisation, idempotent writes, rate limits). Read this BEFORE writing any multi-tenant Xero code. If instead the app talks to a SINGLE Xero org that the builder owns, do NOT use this flow — see "Do you actually need this?" at the top for the much simpler single-tenant approach.
 ---
 
 # Multi-tenant Xero (each user connects their own Xero)
@@ -8,6 +8,14 @@ description: Build a MULTI-TENANT Xero integration where EACH end user of the ap
 This skill is for a **multi-tenant SaaS**: every customer links **their own** Xero
 organisation, and the app reads/writes Xero **as that customer**, with **their**
 tokens. That means owning the entire OAuth2 lifecycle yourself.
+
+**Where to look next**
+
+| Need | Read |
+| --- | --- |
+| Which scopes to request, broad → granular mapping, migration dates | `references/scopes.md` |
+| Tiers, the 5-org Starter cap, premium endpoints (Journals), egress, rate-limit numbers | `references/limits.md` |
+| Dates, money, tax, idempotency rules, contacts, invoice status, other API gotchas | `references/gotchas.md` |
 
 ## Do you actually need this?
 
@@ -17,14 +25,14 @@ a **single** Xero that the *builder* owns — an internal tool, a dashboard over
 own books, a single-merchant storefront, a prototype — **stop and use the
 single-tenant approach instead**:
 
-- **Custom Connection** (recommended for single-org, server-to-server): a
-  machine-to-machine OAuth2 client-credentials app tied to **one** organisation. No
-  user-facing consent redirect, no refresh-token rotation to manage — you exchange
-  client id/secret for a short-lived access token and call the API. Set this up in
-  the Xero developer portal as a *Custom Connection* app.
-- **A single stored refresh token**: register a normal Web App, run the consent
-  flow **once** yourself, and persist the one resulting token set. Same `xero-node`
-  SDK as below, but one token row instead of a vault.
+- **A single stored refresh token** (the default for new single-org apps): register a
+  normal Web App, run the consent flow **once** yourself, and persist the one resulting
+  token set. Same `xero-node` SDK as below, but one token row instead of a vault — and
+  refresh it on a schedule so it never sits unused for 60 days.
+- **An existing Custom Connection**: a machine-to-machine client-credentials app tied to
+  **one** organisation, with no consent redirect and no refresh-token rotation. Since
+  **1 December 2026** Xero no longer lets you create new Custom Connection apps or buy new
+  subscriptions, so use this only if the user already has one.
 
 Use this multi-tenant skill **only** when each end user must connect their *own*
 Xero. The rest of this document assumes that.
@@ -47,7 +55,7 @@ If any is false, the single-tenant approach above is enough.
 
 Multi-tenant means you own app registration, the per-user consent redirect, the
 callback, token storage keyed by *your* user, refresh, and sending the right tenant
-on every call. The official SDK handles PKCE, the code exchange, refresh, and date
+on every call. The official SDK handles the code exchange, the `state` check, refresh, and date
 parsing for you, so use it:
 
 ```bash
@@ -61,7 +69,7 @@ npm install xero-node
 ```
 
 Keep **all** Xero access in one provider module so paths, tenant handling, refresh,
-and the gotchas below live in one place. Don't scatter token logic across the codebase.
+and the gotchas in `references/gotchas.md` live in one place. Don't scatter token logic across the codebase.
 
 ## 1. Register your own Xero app
 
@@ -79,6 +87,11 @@ In the Xero developer portal (developer.xero.com) create a **Web App** OAuth2 ap
   dev domains** rather than guessing.
 - Decide your scopes (see the **Scopes** section). You MUST include
   **`offline_access`** or Xero returns no refresh token.
+- Know the commercial ceiling **before building**: new apps start on the **Starter tier,
+  capped at 5 connected organisations** (and 1,000 API calls per org per day). Going beyond
+  that means a paid tier and App Partner certification, which takes weeks to months. Tell
+  the user this up front — it decides whether multi-tenant is viable for them. Details in
+  `references/limits.md`.
 
 Store **only your app's** Client ID/Secret as environment variables via your secret
 manager — a local `.env` that is git-ignored for development, and your platform's
@@ -88,63 +101,27 @@ env** — those go in the database, encrypted.
 
 ## Scopes
 
-Scopes are **additive** — request the minimum needed and re-run the OAuth consent
-flow to add more later. You **cannot** widen scope on an existing token; the user
-must re-consent. To get a refresh token at all you must include `offline_access`.
+Full tables (granular vs broad, what each scope grants, migration dates, typical sets) are
+in `references/scopes.md`. The rules you need while writing code:
 
-### User / OpenID scopes (identity)
+- Include **`offline_access`** or Xero returns no refresh token.
+- Use the **granular** scopes — `accounting.invoices`, not `accounting.transactions`.
+  Apps created since 2 March 2026 get `invalid scope` for broad scopes, and broad scopes
+  stop working for older apps on 13 September 2027.
+- **Read vs write is decided up front.** `.read` scopes are GET-only, and a scope can't be
+  widened on an existing token: a missing write scope means a 403 on the first POST and
+  every connected user going back through consent.
+- `accounting.journals.read` (the Journals endpoint) is **premium** — Advanced tier and up.
+  Don't build on it unless the user has confirmed the tier (`references/limits.md`).
 
-| Scope | Description |
-| --- | --- |
-| `offline_access` | required for a refresh token (offline connection) |
-| `openid` | use the user's identity |
-| `profile` | first name, last name, full name, Xero user id |
-| `email` | email address |
-
-### Accounting API — prefer granular scopes
-
-Xero is replacing **broad** scopes with **granular** ones. Since **March 2026** all
-new and existing Web/PKCE apps are assigned granular scopes; custom connections
-since **29 April 2026**. Broad scopes keep working for apps that already used them
-only until **September 2027**. **Always prefer the granular scopes** — use
-`accounting.invoices`, NOT `accounting.transactions`.
-
-Deprecated broad scope → the granular scopes that replace it:
-
-| Deprecated (broad) | New granular scopes |
-| --- | --- |
-| `accounting.transactions` | `accounting.invoices`, `accounting.payments`, `accounting.banktransactions`, `accounting.manualjournals` |
-| `accounting.transactions.read` | `accounting.invoices.read`, `accounting.payments.read`, `accounting.banktransactions.read`, `accounting.manualjournals.read` |
-| `accounting.reports.read` | `accounting.reports.aged.read`, `accounting.reports.balancesheet.read`, `accounting.reports.banksummary.read`, `accounting.reports.budgetsummary.read`, `accounting.reports.executivesummary.read`, `accounting.reports.profitandloss.read`, `accounting.reports.trialbalance.read`, `accounting.reports.taxreports.read` |
-
-What each granular scope covers (read variants are the same but GET-only):
-
-| Scope | Grants |
-| --- | --- |
-| `accounting.invoices` | Invoices, CreditNotes, Quotes, PurchaseOrders, RepeatingInvoices, LinkedTransactions, Items |
-| `accounting.payments` | Payments, BatchPayments, Overpayments, Prepayments |
-| `accounting.banktransactions` | BankTransactions, BankTransfers |
-| `accounting.manualjournals` | ManualJournals |
-| `accounting.reports.*.read` | the matching report only (balancesheet, profitandloss, trialbalance, taxreports = GSTReport/BASReport, etc.) |
-
-### Accounting scopes that were never broad (use as-is)
-
-| Scope | Grants |
-| --- | --- |
-| `accounting.settings` / `accounting.settings.read` | Accounts, BrandingThemes, Currencies, Items, InvoiceReminders, Organisation, TaxRates, TrackingCategories, Users |
-| `accounting.contacts` / `accounting.contacts.read` | Contacts, ContactGroups |
-| `accounting.attachments` / `accounting.attachments.read` | attachments across most resources |
-| `accounting.journals.read` | Journals (general ledger) |
-| `accounting.budgets.read` | Budgets |
-
-A typical invoicing SaaS therefore wants:
+A typical invoicing app wants:
 
 ```
 openid profile email offline_access accounting.contacts accounting.invoices
 ```
 
-Source of truth (re-check periodically — dates and assignments change):
-https://developer.xero.com/documentation/guides/oauth2/scopes
+Set it in `XERO_SCOPES`, and make the code's fallback match your intent — an all-`.read`
+default silently hands every customer a read-only token.
 
 ## 2. Per-user token store (database, encrypted)
 
@@ -218,7 +195,11 @@ long-lived client — tokens expire and clients are per-user.
 
 `state` is your CSRF defense and your link back to the initiating user. Persist it
 server-side (short-lived row, or a signed cookie bound to the session) — never trust
-it blind on return. `xero-node` does PKCE internally.
+it blind on return.
+
+`xero-node` does **not** do PKCE, and a Web App doesn't need it: Xero's standard
+authorization-code flow protects the code exchange with your client secret, and `state`
+covers CSRF. Xero documents PKCE only for mobile/desktop apps that can't hold a secret.
 
 ```ts
 // GET /oauth/xero/start
@@ -268,7 +249,7 @@ if (!flow) return res.status(400).send("Invalid state");
 // `state` param, the callback client must also know it, or you get the cryptic
 // `TypeError: checks.state argument is missing` and every connect fails.
 const xero = makeXeroClient(flow.state);
-const tokenSet = await xero.apiCallback(req.url);   // exchanges code (+ PKCE) for tokens
+const tokenSet = await xero.apiCallback(req.url);   // checks state, exchanges code for tokens
 await xero.updateTenants(false);                    // populates xero.tenants
 
 // A single consent can authorize MULTIPLE Xero orgs that all SHARE ONE token set.
@@ -337,109 +318,31 @@ await xero.accountingApi.createInvoices(
 );
 ```
 
-## Date + money + tax normalisation
+## Production gotchas — read `references/gotchas.md` before any write
 
-- **Dates.** The `xero-node` SDK parses Xero's Microsoft-JSON date form
-  (`/Date(1518685950940+0000)/`) into JS `Date` for you. If you ever drop to raw REST
-  (e.g. a paged report endpoint), `new Date()` **cannot** parse that string — run it
-  through a normaliser and emit ISO 8601:
+The details and code are in `references/gotchas.md`. These are the ones that silently
+corrupt books rather than error:
 
-  ```ts
-  export function normalizeXeroDate(v: unknown): Date | null {
-    if (v == null) return null;
-    if (v instanceof Date) return isNaN(v.getTime()) ? null : v;
-    if (typeof v === "string") {
-      const m = v.match(/\/Date\((-?\d+)([+-]\d{4})?\)\//);
-      const d = m ? new Date(Number(m[1])) : new Date(v);
-      return isNaN(d.getTime()) ? null : d;
-    }
-    return null;
-  }
-  ```
+- **Tax is each org's, not yours — and it varies per customer.** `Total` / `AmountDue` can exceed your line sum; the `UnitAmount`
+  you sent is still right, so don't "fix" it.
+- **Contacts aren't deduplicated by email.** Look up by email or `ContactID` and reuse it,
+  or every invoice creates a new contact.
+- **Idempotency keys** (max 128 chars) expire after ~6 minutes and cache errors too.
+  Persist the key with the record and reuse it on retry; dedup the order itself in your
+  own database as well.
+- **Always send the tenant id explicitly.** There is no implicit "current org".
+- **Raw REST dates** come back as `/Date(…)/`; send dates as `YYYY-MM-DD`.
 
-  When **sending** dates, use `YYYY-MM-DD`.
-
-- **Money.** Pass numbers, not pre-formatted currency strings. Control rounding with
-  the `unitdp` (unit decimal places, up to 4) argument on create calls. If you store
-  money in Postgres `numeric` (returned as strings by Drizzle), convert back to
-  numbers before any response validation/parse. Amounts like `AmountDue` come back as
-  numbers.
-
-- **Tax is the org's, not yours.** Each connected organisation applies **its own** tax
-  config to the invoice, so `AmountDue` / `Total` may exceed the sum of your line
-  amounts — e.g. a 15% GST org turns a 2495 line into 2869.25. The `UnitAmount` you
-  posted is still correct; do **not** "fix" this discrepancy. Set `lineAmountTypes`
-  (`Exclusive`, `Inclusive`, `NoTax`) deliberately if you need control. **In
-  multi-tenant this varies per customer** — never hard-code a tax assumption; whatever
-  each org returns is correct for that org.
-
-## Idempotency (avoid duplicate writes)
-
-Writes can be duplicated by retries and double-clicks. Defend at two layers.
-
-**Layer 1 — app level (cheapest):** don't call Xero twice for the same logical
-action. Upsert contacts by email (see gotchas) and dedup the order itself on a stable
-identifier (client-supplied token, or a DB unique constraint) so a double-submitted
-form never reaches Xero twice.
-
-**Layer 2 — Xero idempotency (the safety net):** pass an idempotency key on the
-mutating call (`xero-node`: the `{ idempotencyKey }` options argument; raw REST: the
-`Idempotency-Key` header). Xero caches the first response and returns it for any
-repeat with the same key, so a network-timeout retry can't create a second invoice.
-
-Rules that bite (from Xero's idempotency guide):
-
-- **Only POST/PUT/PATCH** honour the key; it is ignored on GET.
-- **Max 128 characters.** A single `crypto.randomUUID()` (36 chars) is plenty unique —
-  use that as the default. Xero's "concatenate four UUIDs" advice is for extreme
-  volume; if you do that, strip hyphens (4 × 32 = 128) to stay in limit.
-- **Keys expire after ~6 minutes.** They protect transient retries, not long-term
-  dedup. Long-term dedup is Layer 1's job.
-- **Same key + a *different* request → `400` "used with a different request".** A
-  request differs if the URL, body, or method changes. Persist the key alongside the
-  record and reuse the *identical* request when retrying.
-- **Errors are cached too.** If the keyed request errored internally, retrying with the
-  *same* key returns the *same cached error* even after the underlying problem is
-  fixed. To recover, **GET to check whether the resource was actually created**; if
-  not, create again with a **new** key.
-
-When a user *re-submits* a previously **failed** order later, mint a **new** key (the
-old one has expired, and if it hasn't, a cached error would block you) — but first GET
-to confirm no invoice was actually created, so you don't duplicate one that silently
-succeeded.
-
-## Other Xero gotchas (these bite in production)
-
-- **`offline_access` is mandatory for refresh.** Omit it and you get an access token
-  that dies in ~30 min with no way to refresh — the user must re-consent.
-- **Token lifetimes:** access token ~30 min; refresh token ~60 days and **rotates on
-  every refresh**. You MUST persist the new refresh token each time or the next
-  refresh fails. A refresh token also dies if unused for 60 days.
-- **Always pass `tenantId` explicitly** to every `accountingApi.*` call. There is no
-  implicit "current org." With multiple connected orgs, the wrong tenantId silently
-  writes to the wrong company's books.
-- **`updateTenants()` is required** after callback (and worth re-running periodically)
-  — the connected-org list can change as users add/remove orgs.
-- **Contacts are not auto-deduplicated by email.** Posting an invoice with a new
-  contact name creates a NEW contact every time. Upsert yourself: look up by email (or
-  `ContactID`) via `getContacts` and reuse the id; otherwise you litter the org with
-  duplicates.
-- **Invoice status flow:** `DRAFT` → `SUBMITTED` → `AUTHORISED`. Only `AUTHORISED`
-  invoices are real receivables and expose an online payment URL (`getOnlineInvoice`).
-  Use `ACCREC` (sales) vs `ACCPAY` (bills) correctly.
-- **Rate limits (per tenant):** ~60 calls/minute, 5,000/day, plus an app-wide
-  per-minute cap and ~5 concurrent requests. On **429** read the `Retry-After` header
-  and back off — multi-tenant apps hit this fast when looping over orgs. Spread/queue
-  calls per tenant.
-- **`summarizeErrors`:** pass `false` on batch create calls to get per-item validation
-  errors back instead of one opaque failure.
+Tiers, the Starter connection cap, premium endpoints and rate-limit numbers are in
+`references/limits.md`.
 
 ## Security checklist (do not skip)
 
 - **Encrypt** the stored token set at rest; the key (`TOKEN_ENC_KEY`) lives in your
   secret manager / env and is never committed.
 - **Verify `state`** on every callback and bind it to the session (CSRF).
-- PKCE is handled by `xero-node` — don't disable it.
+- **Keep the client secret server-side.** It is what protects the code exchange in a Web
+  App (`xero-node` does not add PKCE, and a Web App doesn't need it).
 - **Never expose tokens to the browser** or any client-readable storage.
 - On a failed refresh, **mark the connection broken and prompt re-connect** — do not
   silently retry forever.

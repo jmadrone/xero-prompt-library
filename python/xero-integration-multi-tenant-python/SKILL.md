@@ -1,6 +1,6 @@
 ---
 name: xero-integration-multi-tenant-python
-description: Build a MULTI-TENANT Xero integration in PYTHON where each end user connects THEIR OWN Xero organisation with their own tokens. Use whenever writing Python (Flask, FastAPI, Django) that talks to Xero for many customers — a SaaS, marketplace app, or anything with a "connect your Xero" button — even if the user just says "add Xero" or "Xero OAuth" without saying multi-tenant. Covers OAuth2 + PKCE consent (Authlib), the `xero-python` SDK, per-user encrypted token storage, the shared-ApiClient token trap, refresh rotation across sibling orgs, tenant selection, disconnect, granular scopes, connection/tier limits, and production gotchas (dates, money, tax, idempotency, rate limits, pagination). Read BEFORE writing any multi-tenant Xero code in Python. If the app talks to ONE Xero org the builder owns, use the single-tenant shortcut at the top instead. For JS/TS use the `xero-integration-multi-tenant` (xero-node) skill.
+description: Build a MULTI-TENANT Xero integration in PYTHON where each end user connects THEIR OWN Xero organisation with their own tokens. Use whenever writing Python (Flask, FastAPI, Django) that talks to Xero for many customers — a SaaS, marketplace app, or anything with a "connect your Xero" button — even if the user just says "add Xero" or "Xero OAuth" without saying multi-tenant. Covers the OAuth2 authorization-code consent flow (Authlib), the `xero-python` SDK, per-user encrypted token storage, the shared-ApiClient token trap, refresh rotation across sibling orgs, tenant selection, disconnect, granular scopes, connection/tier limits, and production gotchas (dates, money, tax, idempotency, rate limits, pagination). Read BEFORE writing any multi-tenant Xero code in Python. If the app talks to ONE Xero org the builder owns, use the single-tenant shortcut at the top instead. For JS/TS use the `xero-integration-multi-tenant` (xero-node) skill.
 ---
 
 # Multi-tenant Xero in Python (each user connects their own Xero)
@@ -19,7 +19,8 @@ token to `xero-python`. Internalise that split before you start.
 | Need | Read |
 | --- | --- |
 | Which scopes to request, broad → granular mapping, what each grants | `references/scopes.md` |
-| Dates, money, tax, idempotency, rate limits, pagination, errors, tier/connection limits | `references/gotchas.md` |
+| Tiers, the 5-org Starter cap, premium endpoints (Journals), egress, rate-limit numbers | `references/limits.md` |
+| Dates, money, tax, idempotency, rate-limit handling, pagination, errors | `references/gotchas.md` |
 
 Read `references/gotchas.md` before writing any code that creates invoices, payments, or
 contacts — several of those gotchas silently corrupt a customer's books rather than error.
@@ -31,17 +32,19 @@ context. If the app talks to a **single** Xero that the *builder* owns — an in
 dashboard over your own books, a single-merchant storefront, a prototype — **stop and use
 the single-tenant approach**:
 
-- **Custom Connection** (recommended for single-org, server-to-server): a client-credentials
-  app tied to **one** organisation, no consent redirect. `xero-python` exchanges the client
-  id/secret directly:
+- **A single stored refresh token** (the default for new single-org apps): register a
+  normal Web App, run consent **once** yourself, persist the one token dict, and refresh it
+  on a schedule so it never sits unused for 60 days.
+- **An existing Custom Connection**: a client-credentials app tied to **one** organisation,
+  no consent redirect. Since **1 December 2026** Xero no longer lets you create new Custom
+  Connection apps or buy new subscriptions, so use this only if the user already has one.
+  `xero-python` exchanges the client id/secret directly:
   ```python
   api_client = ApiClient(Configuration(oauth2_token=OAuth2Token(
       client_id=CLIENT_ID, client_secret=CLIENT_SECRET)))
   api_client.get_client_credentials_token()          # no user-facing redirect
   AccountingApi(api_client).get_organisations("")   # tenant id can be "" for custom connections
   ```
-- **A single stored refresh token**: register a normal Web App, run consent **once**
-  yourself, persist the one token dict, refresh it on a schedule.
 
 Build the full flow below only if **all** of these are true:
 
@@ -64,7 +67,7 @@ pip install xero-python authlib cryptography sqlalchemy
 - **`xero-python`** — official SDK: API calls, token refresh, tenant discovery. It is
   **synchronous** (`requests` under the hood); in FastAPI/async code run calls in a
   threadpool (`await run_in_threadpool(...)`) rather than blocking the event loop.
-- **`authlib`** — the OAuth client for consent + code exchange, with clean PKCE support.
+- **`authlib`** — the OAuth client for consent + code exchange.
   The official Xero Flask sample uses `flask-oauthlib`, which is **deprecated** — prefer
   Authlib. Framework-agnostic.
 - **`cryptography`** — AES-GCM for tokens at rest.
@@ -90,7 +93,7 @@ In the developer portal (developer.xero.com) create a **Web App** OAuth2 app:
 - Know the commercial ceiling: new apps start on the **Starter tier, capped at 5 connected
   organisations**. Going beyond that means a paid tier and App Partner certification. Tell
   the user this up front — it shapes whether "multi-tenant" is viable for them. Details in
-  `references/gotchas.md`.
+  `references/limits.md`.
 
 Store **only your app's** Client ID/Secret as environment variables via your secret manager.
 Also add a 32-byte **`TOKEN_ENC_KEY`** (base64) for encrypting stored tokens. **Never commit
@@ -206,12 +209,15 @@ def make_api_client(ctx: ConnCtx) -> ApiClient:
 
 Never cache the returned client on a module, global, session or app object.
 
-## 4. Start consent (per user, persisting state AND code_verifier)
+## 4. Start consent (per user, persisting state)
 
-PKCE means there is a `code_verifier` the callback needs. The callback is a *separate* HTTP
-request, so persist both `state` (CSRF + link to the initiating user) **and**
-`code_verifier` server-side, keyed to the user, with a short TTL. The SDK will not remember
-either for you.
+A **Web App** uses Xero's standard authorization-code flow: the server holds the client
+secret, and `state` is the CSRF defence. Xero documents PKCE only for mobile/desktop apps
+that *cannot* hold a secret, so don't add it here (see the security checklist).
+
+The callback is a *separate* HTTP request, so persist `state` (CSRF + link to the
+initiating user) server-side, keyed to the user, with a short TTL. Neither Authlib nor the
+SDK will remember it for you.
 
 ```python
 from datetime import datetime, timedelta, timezone
@@ -228,11 +234,9 @@ def build_consent_url(user_id: str) -> str:
         client_secret=os.environ["XERO_CLIENT_SECRET"],
         scope=SCOPES,
         redirect_uri=os.environ["XERO_REDIRECT_URI"],
-        code_challenge_method="S256",          # PKCE
     )
     url, state = oauth.create_authorization_url(AUTH_URL)
     save_flow_state(user_id=user_id, state=state,
-                    code_verifier=oauth.code_verifier,   # MUST persist for the callback
                     expires_at=datetime.now(timezone.utc) + timedelta(minutes=10))
     return url
 ```
@@ -265,7 +269,6 @@ def handle_callback(request_url: str, state: str):
         client_id=os.environ["XERO_CLIENT_ID"],
         client_secret=os.environ["XERO_CLIENT_SECRET"],
         redirect_uri=os.environ["XERO_REDIRECT_URI"],
-        code_verifier=flow.code_verifier,               # PKCE: same verifier as consent
     )
     token = dict(oauth.fetch_token(TOKEN_URL, authorization_response=request_url))
 
@@ -332,7 +335,7 @@ with xero_for(user_id, tenant_id) as (client, tid):
         # e.error_data holds Xero's ValidationErrors per element — surface these to the user
         ...
     except HTTPStatusException as e:
-        # 401 → token problem, 403 → scope/tier, 429 → back off (see gotchas), 5xx → retry
+        # 401 → token problem, 403 → scope/tier, 429 → back off (see references/gotchas.md), 5xx → retry
         ...
 ```
 
@@ -359,9 +362,11 @@ which is why section 6 flips `status` to `needs_reconnect` instead of retrying.
 
 - **Encrypt** the stored token set at rest; `TOKEN_ENC_KEY` lives in the secret manager and
   is never committed.
-- **Verify `state`** on every callback and bind it to the initiating user/session; persist
-  and check the PKCE `code_verifier` too. Expire flow state after ~10 minutes.
-- Keep PKCE on (`code_challenge_method="S256"`).
+- **Verify `state`** on every callback and bind it to the initiating user/session. Expire
+  flow state after ~10 minutes.
+- **Keep the client secret server-side.** It is what protects the code exchange in a Web
+  App. PKCE is for Xero's mobile/desktop app type, which has no secret; if you ever build
+  one of those, it needs a different app registration and flow.
 - **Never expose tokens to the browser** or any client-readable storage.
 - **Always pass `tenant_id` explicitly** on every `AccountingApi` call; never derive it from
   anything but the current request's authenticated user.

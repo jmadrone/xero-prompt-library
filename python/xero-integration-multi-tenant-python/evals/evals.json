@@ -1,0 +1,41 @@
+{
+  "skill_name": "xero-integration-multi-tenant-python",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Add 'Connect your Xero' to our FastAPI SaaS. Each customer links their own org and we sync their contacts.",
+      "expected_output": "Authlib consent + callback, xero-python per-request ApiClient, encrypted per-user tokens, ORGANISATION tenants only.",
+      "files": [],
+      "expectations": [
+        "Uses Authlib for the consent redirect and code exchange, xero-python for API calls",
+        "Builds a fresh ApiClient per request (e.g. make_api_client) instead of a module-level/global client",
+        "Persists and verifies state; does not add PKCE (code_challenge/code_verifier) to the Web App flow",
+        "Filters connections to tenant_type ORGANISATION and does not assume connections[0]",
+        "Runs the synchronous xero-python calls in a threadpool from async FastAPI handlers",
+        "Requests granular scopes (e.g. accounting.invoices, accounting.contacts) plus offline_access; never accounting.transactions"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "Customers say they sometimes see another company's invoices in our Flask app under load. We use one global xero-python ApiClient with a token getter that reads from flask.g.",
+      "expected_output": "Identifies the shared ApiClient token trap and fixes it with a per-request client.",
+      "files": [],
+      "expectations": [
+        "Identifies the shared ApiClient as the cause: token state lives on the client, so concurrent requests bleed tokens",
+        "Replaces it with one ApiClient per request whose getter/saver close over that request's connection",
+        "Passes tenant_id explicitly on every AccountingApi call"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "We want to pull the general ledger for each customer using the Journals endpoint. Write the sync job.",
+      "expected_output": "Flags Journals as premium before writing the job.",
+      "files": [],
+      "expectations": [
+        "Warns that GET /Journals (accounting.journals.read) is a premium endpoint needing the Advanced tier and Xero approval",
+        "Asks whether the user is on that tier or offers reports/manual journals scopes as the accessible alternative",
+        "Paginates and throttles per tenant, honouring Retry-After on 429"
+      ]
+    }
+  ]
+}
